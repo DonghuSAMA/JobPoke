@@ -1,0 +1,5 @@
+const fs=require('node:fs')
+require('node:child_process').execFileSync(process.execPath,['node_modules/typescript/bin/tsc'],{stdio:'inherit'})
+fs.cpSync('static','outputs/dist',{recursive:true})
+fs.copyFileSync('node_modules/exceljs/dist/exceljs.min.js','outputs/dist/exceljs.min.js')
+fs.copyFileSync('node_modules/exceljs/LICENSE','outputs/dist/ExcelJS-LICENSE.txt')

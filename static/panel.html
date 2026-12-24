@@ -1,0 +1,34 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>求职助手</title>
+<link rel="stylesheet" href="panel.css">
+<header><b>求职助手</b><span id="state">OFF</span></header>
+<nav><button id="control" aria-pressed="true">筛选操作</button><button id="data" aria-pressed="false">岗位记录</button></nav>
+<main><div id="error" role="alert"></div><div id="settings">
+<section><strong id="step">等待开始</strong>
+<div id="metrics"><div>本轮浏览<b id="seen">0</b></div><div>今日入选<b id="selected">0</b></div><div>本轮已发<b id="sent">0</b></div></div>
+<label class="automatic"><input type="checkbox" id="continuous" style="width:auto"> 自动打招呼 <small>开启后会联系真实招聘者</small></label>
+<div class="actions">
+<button id="start">开始筛选</button> <button id="pause">暂停</button> <button id="resume">继续</button> <button id="stop">停止</button> <button id="finish">结算名单</button>
+</div></section>
+<details><summary>筛选设置 <small id="criteria"></small></summary>
+<label>账号别名<input id="account"></label><label>城市（空格分开）<input id="cities"></label>
+<div class="line"><label>最低月薪<input type="number" id="floor"></label><label>经验年限<input type="number" id="years"></label><label>每日目标<input type="number" id="target"></label></div>
+<textarea id="words" rows="2"></textarea><button id="save">保存设置</button><span id="saved"></span><details><summary id="groups"></summary><div id="links"></div></details></details>
+<details><summary>运行详情</summary><p id="last"></p><p id="counts"></p><small id="timing"></small><p id="native"></p><p id="diagnostics"></p></details>
+<details id="manual"><summary>手动试筛与录入</summary>
+<p>每行填 岗位编号 | 职位 | 公司 | 城市 | 月薪 | 沟通状态 | 完整职责及要求</p>
+<textarea id="input" rows="4" placeholder="粘贴职位文本，或按上方格式录入多条"></textarea>
+<button id="sample">填入示例</button> <button id="try">试筛</button> <button id="import">正式录入</button>
+<p>试筛不计数。正式录入后点结算，编号请沿用职位网址中的 ID。沟通状态填未联系、已联系或未知。</p><div id="preview"></div></details>
+</div><div id="records" hidden>
+<section><div class="line"><input type="date" id="from"><input type="date" id="to"><select id="filter"><option>全部</option><option>已选入</option><option>符合</option><option>待核实</option><option>排除</option><option>重复</option></select></div>
+<input id="keyword" type="search" placeholder="搜索职位、公司、城市或岗位编号">
+<button id="week">近七天</button> <button id="today">今日</button> <button id="query">查询</button> <button id="excel">导出 Excel</button>
+<p id="stats"></p>
+<div class="grid"><table><thead><tr><th>职位 / 公司</th><th>城市</th><th>月薪</th><th>面试</th><th>结论</th><th>操作</th></tr></thead><tbody id="results"></tbody></table></div>
+<div class="pager"><span id="pages"></span><select id="size"><option value="10">10 条/页</option><option value="20">20 条/页</option><option value="50">50 条/页</option></select><button id="prev">上一页</button><button id="next">下一页</button></div></section>
+<details><summary>往日顺延 · 复核后按原编号重新录入</summary><div id="queue"></div></details>
+<footer><small id="space"></small><button id="clear">清理数据</button></footer></div>
+<dialog id="confirmClear"><strong>清理本账号的全部历史？</strong><p id="scope"></p>
+<p>将删除所有日期的岗位明细、顺延候选、任务及日志。保留设置、已选岗位编号、每日名额和沟通去重记录。删除后无法恢复。</p>
+<div class="actions"><button id="cancelClear" autofocus>取消</button><button id="deleteRecords">确认清理</button></div></dialog>
+</main><script type="module" src="panel.js"></script></html>
