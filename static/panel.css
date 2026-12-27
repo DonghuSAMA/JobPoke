@@ -39,3 +39,11 @@ dialog::backdrop{background:#102c3866}dialog p{font-size:13px}
 dialog .actions{justify-content:flex-end}#deleteRecords{background:#aa4134;color:white}
 #error:not(:empty){padding:6px 0 10px}
 [hidden]{display:none!important}
+#outcomes{color:#235b58;font-size:13px;margin:0 0 10px}
+#outcomes:empty{display:none}
+#breakdown{background:#f3f8f8;border-radius:8px;padding:8px 10px;margin:6px 0}
+#causes>div{display:grid;grid-template-columns:70px 1fr;align-items:baseline;font-size:12px}
+#causes button{font-size:12px;background:white;border:1px solid #d5e2e1;padding:3px 6px;margin:2px 4px 2px 0}
+#causes button:hover{border-color:#087769}
+#causes button[aria-pressed=true]{background:#087769;color:white;border-color:#087769}
+#results .manual{color:#8a5500}

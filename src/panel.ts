@@ -12,6 +12,45 @@ async function msg(type:string,data={}){
 let cfg={...defaults,...(await chrome.storage.local.get("cfg")).cfg}
 let run:any,records:any,rows:any[]=[],page=1
 let expanded=""
+let cause:{outcome:string,label:string}|undefined
+const manualCheck=(row:any)=>row.outcome==="符合"&&(row.history==="未知"||!!row.contactIssue)
+const checkNote="沟通状态需人工核实，不自动联系"
+function blockerLabels(row:any){
+ // Old records mix decision reasons with supporting evidence. Only the first item is reliable.
+ const blockers:string[]=row.blockers?.length?row.blockers:[row.reasons?.[0]||"原因未记录"]
+ return new Set(blockers.map(reason=>reason.replace(/^列表初筛\s*·\s*/,"").split(/[：:]/)[0].trim()))
+}
+function filterByCause(query:any[]){
+ const root=el("causes")
+ root.replaceChildren()
+ for(const outcome of ["待核实","排除"]){
+  const items=query.filter(row=>row.outcome===outcome)
+  if(!items.length&&cause?.outcome!==outcome)continue
+  const counts=new Map<string,number>()
+  if(cause?.outcome===outcome)counts.set(cause.label,0)
+  for(const row of items){
+   for(const label of blockerLabels(row))counts.set(label,(counts.get(label)||0)+1)
+  }
+  const line=document.createElement("div")
+  const buttons=document.createElement("div")
+  line.append(outcome+" "+items.length,buttons)
+  for(const [label,count] of [...counts].sort((a,b)=>b[1]-a[1])){
+   const button=document.createElement("button")
+   const active=cause?.outcome===outcome&&cause.label===label
+   button.textContent=label+" "+count
+   button.setAttribute("aria-pressed",String(active))
+   button.onclick=()=>{
+    cause=active?undefined:{outcome,label}
+    page=1
+    drawRecords()
+   }
+   buttons.append(button)
+  }
+  root.append(line)
+ }
+ el("breakdown").hidden=!root.childElementCount
+ return cause?query.filter(row=>row.outcome===cause.outcome&&blockerLabels(row).has(cause.label)):query
+}
 function drawTable(){
  const size=Number(el("size").value)
  const pages=Math.max(1,Math.ceil(rows.length/size))
@@ -35,6 +74,12 @@ function drawTable(){
   const company=document.createElement("small")
   company.textContent=[row.company,row.recruiterName].filter(Boolean).join(" · ")
   job.append(title,company)
+  if(manualCheck(row)){
+   const note=document.createElement("small")
+   note.className="manual"
+   note.textContent=row.contactIssue?row.contactIssue+"，不自动联系":checkNote
+   job.append(note)
+  }
   for(const value of [row.city,row.salaryText,row.interview,row.selectedDay?"已选入":row.outcome]){
    tr.insertCell().textContent=value||"未获取"
   }
@@ -46,7 +91,9 @@ function drawTable(){
   if(expanded===key){
    const cell=body.insertRow().insertCell()
    cell.colSpan=6
-   cell.textContent=[row.day,row.jobKey,row.history,...row.reasons,...row.sources,"重复 "+row.repeatCount+" 次"].join(" / ")
+   cell.textContent=[row.day,row.jobKey,row.history,row.contactIssue,
+    row.recruiterAlias&&row.recruiterAlias===row.recruiterKey?"按公司和招聘者姓名去重":"",
+    ...row.reasons,...row.sources,"重复 "+row.repeatCount+" 次"].filter(Boolean).join(" / ")
   }
  }
 }
@@ -81,18 +128,32 @@ async function refresh(){
  records=await msg("list",{account:cfg.account,from:el("from").value,to:el("to").value})
  run=records.run
  const currentRows=records.rows.filter(row=>row.runId===run?.runId)
+ const matches=currentRows.filter(row=>row.outcome==="符合")
  const unresolved=currentRows.filter(row=>row.outcome==="待核实")
+ const excluded=currentRows.filter(row=>row.outcome==="排除")
+ const needsSettlement=run?.day===day()&&!run.continuous&&["RUN","II","!","?"].includes(run.state)&&matches.some(row=>!row.selectedDay)
+ const totals="本轮符合 "+matches.length+"　待核实 "+unresolved.length+"　排除 "+excluded.length
+ show("outcomes",currentRows.length?totals+(needsSettlement?"　仅筛选尚未结算，完成后点「结算名单」":""):run?.count?"当前账号和日期范围内没有本轮记录":"")
  const salaries=unresolved.filter(row=>row.reasons.some(reason=>/^薪资|区间跨/.test(reason)))
  const missingDetails=unresolved.filter(row=>row.readError||!row.complete)
  const missingId=currentRows.filter(row=>row.outcome==="符合"&&!row.recruiterKey&&row.cleanUrl)
- show("diagnostics",currentRows.length?"当前查询内本轮记录 "+currentRows.length+" · 薪资待核实 "+salaries.length+" · 详情未确认 "+missingDetails.length+" · 符合但缺招聘者标识 "+missingId.length:"")
+ const issues=new Map<string,number>()
+ for(const row of matches){
+  for(const issue of row.contactIssue?.split("、")||[])issues.set(issue,(issues.get(issue)||0)+1)
+ }
+ const detail=[...issues].sort((a,b)=>b[1]-a[1]).map(([reason,n])=>reason+" "+n)
+ show("diagnostics",currentRows.length?["本轮记录 "+currentRows.length,"薪资待核实 "+salaries.length,"详情未确认 "+missingDetails.length,
+  "符合但沟通状态未知 "+matches.filter(row=>row.history==="未知").length,"符合但缺招聘者标识 "+missingId.length,
+  "按公司和姓名识别 "+matches.filter(row=>row.recruiterAlias&&row.recruiterKey===row.recruiterAlias).length,...detail].join(" · "):"")
  const labels={RUN:"运行中",WAIT:"等待回执",II:"已暂停",OFF:"未运行",OK:"已完成","!":"需要处理","?":"待检查"}
  show("state",labels[run?.state]||"未运行")
  show("seen",String(run?.count||0))
  show("selected",records.today+" / "+cfg.target)
  show("sent",String(run?.sent||0))
- show("criteria",cfg.cities+" · "+cfg.floor+" 元起 · "+cfg.years+" 年经验")
+ show("criteria",cfg.cities+" · 月薪上限至少 "+cfg.floor+" 元 · "+cfg.years+" 年经验")
  const running=run?.state==="RUN"||run?.state==="WAIT"
+ el("checkEntry").hidden=running
+ if(running)el("probeResult").hidden=true
  el("finish").disabled=run?.state==="WAIT"||!!run?.continuous
  el("continuous").disabled=running
  if(running)el("continuous").checked=!!run.continuous
@@ -114,14 +175,18 @@ async function refresh(){
  show("counts","本轮浏览 "+(run?.count||0)+" · 初筛排除 "+(run?.screened||0)+" · 重复 "+(run?.repeats||0)+" · 目标 "+(run?.cfg.target||cfg.target))
  show("timing","心跳 "+time(run?.heartbeatAt)+"　进展 "+time(run?.progressAt)+"　保存 "+time(run?.savedAt))
  if(!running||!progress)show("last",run?.last||"")
+ drawRecords()
+ render("queue",records.queue)
+}
+function drawRecords(){
  const filter=el("filter").value
- rows=records.rows.filter(j=>filter==="全部"||j.outcome===filter||filter==="重复"&&j.repeatCount||filter==="已选入"&&j.selectedDay)
+ rows=records.rows.filter(j=>filter==="全部"||j.outcome===filter||filter==="重复"&&j.repeatCount||filter==="已选入"&&j.selectedDay||filter==="需核实沟通"&&manualCheck(j))
  rows.sort((a,b)=>Number(!!b.selectedDay)-Number(!!a.selectedDay)||a.rank-b.rank||a.firstQueuedAt-b.firstQueuedAt)
  const keyword=el("keyword").value.trim().toLowerCase()
  if(keyword)rows=rows.filter(j=>[j.title,j.company,j.recruiterName,j.city,j.jobKey].join(" ").toLowerCase().includes(keyword))
+ rows=filterByCause(rows)
  show("stats",["已选入","符合","待核实","排除"].map(label=>label+" "+rows.filter(j=>label==="已选入"?j.selectedDay:j.outcome===label).length).join("　"))
  drawTable()
- render("queue",records.queue)
 }
 function parse(strict=false){
  return el("input").value.trim().split(/\r?\n/).filter(Boolean).map((line,index)=>{
@@ -139,6 +204,16 @@ function parse(strict=false){
  })
 }
 async function action(id:string){
+ if(id==="probe"){
+  show("error","")
+  el("probeResult").hidden=true
+  const [tab]=await chrome.tabs.query({active:true,currentWindow:true})
+  if(!isJobPage(tab.url||"")||!new URL(tab.url!).pathname.startsWith("/web/geek/job"))throw Error("请打开 BOSS 职位列表并选中一个职位")
+  const [probe]=await chrome.scripting.executeScript({target:{tabId:tab.id!},func:observe,args:["probe",false,null,true]})
+  show("probeResult",probe?.result||"无法检测，请刷新职位列表后重试")
+  el("probeResult").hidden=false
+  return
+ }
  const dialog=document.querySelector<HTMLDialogElement>("#confirmClear")!
  if(id==="cancelClear"){dialog.close();return}
  if(id==="clear"){
@@ -154,6 +229,7 @@ async function action(id:string){
   dialog.close()
   const result=await msg("clear",JSON.parse(dialog.dataset.snapshot!))
   show("error","已清理 "+result.removed+" 条岗位记录")
+  cause=undefined
   page=1
   return refresh()
  }
@@ -169,6 +245,7 @@ async function action(id:string){
   return drawTable()
  }
  if(["query","week","today"].includes(id))page=1
+ if(["week","today","start","resume","import","save"].includes(id))cause=undefined
  show("error","")
  if(id==="save"||id==="start"||id==="resume"){
   const next={...cfg}
@@ -219,10 +296,17 @@ async function action(id:string){
  }
 }
 for(const button of document.querySelectorAll("button"))button.onclick=()=>action(button.id).catch(e=>show("error",e.message))
-for(const key of ["filter","size","from","to"])el(key).onchange=()=>{page=1;refresh()}
+for(const key of ["filter","size","from","to"])el(key).onchange=()=>{if(key!=="size")cause=undefined;page=1;refresh()}
 el("keyword").oninput=()=>{page=1;refresh()}
 groups()
 await refresh()
+if(run?.continuous&&run.state==="!"&&run.accountKey===cfg.account&&run.step?.startsWith("发送结果未知")){
+ const [tab]=await chrome.tabs.query({active:true,currentWindow:true})
+ if(tab?.id===run.tabId&&isJobPage(tab.url||"")){
+  const result=await msg("reconcile",{runId:run.runId,account:cfg.account,tab:tab.id})
+  if(result.run?.state!=="!")await refresh()
+ }
+}
 el("continuous").onchange=()=>refresh()
 setInterval(()=>{if(["RUN","WAIT"].includes(run?.state))refresh()},4000)
 navigator.storage.estimate().then(s=>show("space","扩展存储估算 "+(s.usage!/1048576).toFixed(2)+" MB / "+Math.round(s.quota!/1048576)+" MB")).catch(()=>show("space","容量未知"))

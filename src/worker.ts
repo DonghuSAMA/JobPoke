@@ -79,7 +79,7 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
   if(["OK","OFF"].includes(code)) r.endedAt=now
   events.put({eventId:crypto.randomUUID(),runId:r.runId,day:r.day,occurredAt:now,code,reason:step,notifiedAt:alert?now:null})
  }
- if(sender?.tab && (sender.tab.id!==r?.tabId||m.id!==r?.binding||!["batch","beat","error","poll","end","screen","filters","pixels"].includes(m.type))) return false
+ if(sender?.tab && ((sender.frameId??0)!==0||sender.tab.id!==r?.tabId||m.id!==r?.binding||!["batch","beat","error","poll","end","screen","filters","pixels"].includes(m.type))) return false
  if(m.type==="pixels"){
   await done
   if(r?.state!=="RUN"||sender?.frameId!==0||!sender.tab||r.navigating||r.pending)return false
@@ -100,21 +100,56 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
   else if(m.type==="restart"||m.type==="lost"&&m.tab===r.tabId) state("!","专用页中断，请在职位页点击继续",true)
   else if(now-r.heartbeatAt>120000||now-r.progressAt>300000) state("?","长时间无进展，请检查职位页",true)
  }
+ // Recover only the latest timed-out operation in this run, on the original tab.
+ // Never start the reader or grant a fresh reservation during recovery.
+ if(m.type==="reconcile"||m.type==="reconciled"){
+  if(sender?.tab||r?.state!=="!"||!r.continuous||r.pending||r.runId!==m.runId||r.tabId!==m.tab||
+     r.accountKey!==m.account||r.day!==today||!r.step?.startsWith("发送结果未知"))return {run:r}
+  const op=(await request(greetings.getAll())).filter(g=>g.accountKey===r.accountKey&&g.runId===r.runId)
+   .sort((a,b)=>b.startedAt-a.startedAt)[0]
+  if(op?.status!=="unknown"||!op.recruiterKey)return {run:r}
+  if(m.type==="reconcile"){
+   await done
+   const [result]=await chrome.scripting.executeScript({target:{tabId:r.tabId},func:observe,
+    args:["receipt",false,null,{jobKey:op.jobKey,recruiterKey:op.recruiterKey,recruiterAlias:op.recruiterAlias||""}]}).catch(()=>[])
+   if(result?.result!=="confirmed")return {run:r}
+   return handle({...m,type:"reconciled",operationId:op.operationId})
+  }
+  if(op.operationId!==m.operationId)return {run:r}
+  r.pending=op
+  m={type:"receipt",operationId:op.operationId,status:"confirmed",recovered:true}
+ }
  if(r?.pending&&(m.type==="restart"||m.type==="lost"&&m.tab===r.tabId||now-r.pending.startedAt>15000||m.type==="receipt")){
   const op=r.pending
   if(m.type==="receipt"&&m.operationId!==op.operationId)return false
-  op.status=m.status==="confirmed"?"confirmed":m.status==="skipped"?"skipped":"unknown"
+  const reply=m.type==="receipt"?m.status:"unknown"
+  op.status=reply==="confirmed"||reply==="confirmedBlocked"?"confirmed":reply==="skipped"?"skipped":"unknown"
   op.updatedAt=now
-  greetings.put(op)
   const result={confirmed:"已确认发送",skipped:"页面变化，已跳过",unknown:"发送结果未知，请核对官网会话，不会重发"}[op.status]
   const row=await request(decisions.get([r.runId,op.jobKey]))
+  // Only a pre-click refusal is safe to release. Uncertain clicks must stay deduplicated.
+  if(op.status==="skipped"){
+   greetings.delete([op.accountKey,op.jobKey])
+   delete row.selectedDay
+   r.total=Math.max(0,r.total-1)
+  }else greetings.put(op)
   row.history=result
+  row.greetingStatus=result
   decisions.put(row)
   jobs.put(row)
   delete r.pending
   dirty=true
   if(op.status==="confirmed")r.sent=(r.sent||0)+1
-  if(r.continuous&&active(r)&&op.status==="confirmed"){
+  if(m.recovered){
+   const full=r.total>=r.cfg.target
+   state(full?"OK":"II",full?"已核实上次发送，今日已达目标":"已核实上次发送，任务已暂停，可继续筛选")
+  }else if(reply==="confirmedBlocked"&&active(r)){
+   state("!","已确认发送，弹窗未关闭。请点「留在此页」后继续",true)
+  }else if(r.continuous&&active(r)&&op.status==="skipped"){
+   r.progressAt=now
+   r.last=row.title+" · "+result
+   state("RUN","页面变化，未点击，已释放名额并继续筛选")
+  }else if(r.continuous&&active(r)&&op.status==="confirmed"){
    r.progressAt=now
    const full=r.total>=r.cfg.target
    state(full?"OK":"RUN","今日合格 "+r.total+" · 本轮已发 "+r.sent,full)
@@ -129,7 +164,7 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
    r.cfg.target=m.cfg.target
   }else{
    const startedAt=Math.max(now,(r?.startedAt||0)+1)
-   r={runId:crypto.randomUUID(),accountKey:m.cfg.account,day:today,cfg:m.cfg,tabId:m.tab,mode:"仅筛选",ruleVersion:"1.15",startedAt,count:0,repeats:0}
+   r={runId:crypto.randomUUID(),accountKey:m.cfg.account,day:today,cfg:m.cfg,tabId:m.tab,mode:"仅筛选",ruleVersion:"1.16",startedAt,count:0,repeats:0}
   }
   r.binding=crypto.randomUUID()
   r.continuous=m.continuous===true&&m.tab>=0
@@ -177,7 +212,7 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
    const old=await request(jobs.get([r.accountKey,job.jobKey]))
    const previous=await request(decisions.get([r.runId,job.jobKey]))
    const {body,...snapshot}=job
-   const row={...snapshot,...judge(job,r.cfg),binding:sender?.tab?r.binding:null,accountKey:r.accountKey,runId:r.runId,day:today,decidedAt:now,
+   let row={...snapshot,...judge(job,r.cfg),binding:sender?.tab?r.binding:null,accountKey:r.accountKey,runId:r.runId,day:today,decidedAt:now,
     firstQueuedAt:old?.firstQueuedAt??now,selectedDay:old?.selectedDay,updatedAt:now,
     sources:[...new Set([...(previous?.sources||[]),job.source])],repeatCount:previous?previous.repeatCount+1:0}
    if(previous) r.repeats++
@@ -185,37 +220,52 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
     r.progressAt=now
     if(!previous) r.count++
    }
-   if(previous?.complete&&!job.complete) Object.assign(row,previous,{repeatCount:row.repeatCount,sources:row.sources})
-   if(initialReasons.length&&!previous?.complete){
+   if(previous?.complete&&(!job.complete||job.readError)){
+    row={...previous,repeatCount:row.repeatCount,sources:row.sources}
+   }else if(initialReasons.length){
     row.outcome="排除"
-    row.reasons=initialReasons.map(reason=>"列表初筛 · "+reason)
+    row.blockers=row.reasons=initialReasons.map(reason=>"列表初筛 · "+reason)
     if(!previous)r.screened=(r.screened||0)+1
-   }
-   if("readError" in job){
+   }else if(job.readError){
     row.outcome="待核实"
-    row.reasons=[String(job.readError)]
-    row.detail=false
+    row.blockers=row.reasons=[job.readError]
+    row.detail=row.complete=false
    }
+   if(previous?.greetingStatus)Object.assign(row,{history:previous.greetingStatus,greetingStatus:previous.greetingStatus})
    jobs.put(row)
    decisions.put(row)
    r.last=row.title+" · "+row.outcome+" · "+row.reasons[0]
   }
   if(m.type==="batch") r.step=r.continuous?"逐条筛选 · 本轮已发 "+(r.sent||0):"正在筛选"
  }
- const instant=!initialReasons.length&&r?.continuous&&r.state==="RUN"&&sender?.tab&&m.type==="batch"&&m.jobs?.length===1
+ const fresh=m.type==="batch"&&m.jobs?.length===1?m.jobs[0]:null
+ const instant=!initialReasons.length&&r?.continuous&&r.state==="RUN"&&!r.navigating&&!r.pending&&sender?.tab&&fresh?.detail&&
+  fresh.complete&&!fresh.readError&&!fresh.contactIssue&&fresh.history==="未联系"&&!!fresh.recruiterKey
  if(instant)m={...m,auto:true,tab:r.tabId,jobKey:m.jobs[0].jobKey}
  if((instant||m.type==="finish"&&!r?.continuous)&&r?.day===today&&["RUN","II","?","!","OK"].includes(r.state)){
   if(m.cfg&&m.cfg.account!==r.accountKey)return {error:"请切回任务账号再结算"}
   if(m.cfg)r.cfg.target=m.cfg.target
   const pool=(await request(jobs.getAll())).filter(j=>j.accountKey===r.accountKey)
   let total=pool.filter(j=>j.selectedDay===today).length
-  const candidates=pool.filter(j=>j.runId===r.runId&&!j.selectedDay&&j.outcome==="符合"&&(!instant||j.jobKey===m.jobKey))
+  const candidates=pool.filter(j=>j.runId===r.runId&&!j.selectedDay&&j.outcome==="符合"&&(!instant||
+   j.jobKey===m.jobKey&&j.binding===r.binding&&j.history==="未联系"&&!j.contactIssue&&!j.greetingStatus&&
+   j.recruiterKey===fresh.recruiterKey&&j.recruiterAlias===fresh.recruiterAlias))
   candidates.sort((a,b)=>a.rank-b.rank||a.firstQueuedAt-b.firstQueuedAt||a.jobKey.localeCompare(b.jobKey))
-  const auto=m.auto===true&&r.state==="RUN"&&m.tab===r.tabId&&r.tabId>=0
-  if(m.auto&&!auto)return {error:"请在正在筛选的原职位详情页操作"}
+  const auto=!!instant
+  if(m.auto&&!auto)return {error:"仅筛选模式不会自动联系招聘者"}
   const selected=[]
   for(const j of candidates){
    if(total>=r.cfg.target) break
+   // Keep existing IDs and compare aliases on both layouts, in the reservation transaction.
+   if(auto&&(await request(greetings.get([r.accountKey,j.jobKey]))||
+      await request(greetings.index("accountKey,recruiterKey").get([r.accountKey,j.recruiterKey]))||
+      j.recruiterAlias&&(await request(greetings.getAll())).some(op=>op.accountKey===r.accountKey&&
+       (op.recruiterAlias===j.recruiterAlias||op.recruiterKey===j.recruiterAlias)))){
+    j.history="已跳过：岗位或招聘者已有沟通记录"
+    jobs.put(j)
+    decisions.put(j)
+    continue
+   }
    j.selectedDay=today
    selected.push(j)
    jobs.put(j)
@@ -225,25 +275,16 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
   r.remaining=candidates.filter(j=>!j.selectedDay).length
   r.total=total
   const summary="今日合格 "+total+"/"+r.cfg.target+" · 顺延 "+r.remaining
-  const target=selected.find(j=>j.detail&&j.binding===r.binding&&j.jobKey===m.jobKey&&j.recruiterKey&&j.history==="未联系")
-  if(auto&&target&&!await request(greetings.get([r.accountKey,target.jobKey]))&&
-    !await request(greetings.index("accountKey,recruiterKey").get([r.accountKey,target.recruiterKey]))){
+  const target=auto&&selected[0]
+  if(target){
    pending={accountKey:r.accountKey,runId:r.runId,operationId:crypto.randomUUID(),jobKey:target.jobKey,
-    recruiterKey:target.recruiterKey,startedAt:now,updatedAt:now,status:"pending"}
+    recruiterKey:target.recruiterKey,recruiterAlias:target.recruiterAlias,startedAt:now,updatedAt:now,status:"pending"}
    greetings.add(pending)
    r.pending=pending
-   if(!instant)r.mode="自动打招呼"
    state("WAIT","正在核实招呼结果")
   }else if(instant){
    if(total>=r.cfg.target)state("OK","已达目标 · 本轮已发 "+(r.sent||0),true)
-   else if(selected.length){
-    r.step=target?"已跳过：岗位或招聘者已有沟通记录":"已跳过：无法确认招聘者标识"
-    r.last=selected[0].title+" · "+r.step
-    selected[0].history=r.step
-    decisions.put(selected[0])
-    jobs.put(selected[0])
-   }
-  }else state("OK",summary+(auto?" · 无可安全联系的新岗位，已跳过":" · 仅筛选"),true)
+  }else state("OK",summary+" · 仅筛选",true)
  }
  if(dirty){
   r.savedAt=now
@@ -279,7 +320,8 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
   }
  }
  if(pending){
-  chrome.tabs.sendMessage(r.tabId,{type:"greet",id:r.binding,jobKey:pending.jobKey,recruiterKey:pending.recruiterKey},{frameId:0})
+  chrome.tabs.sendMessage(r.tabId,{type:"greet",id:r.binding,jobKey:pending.jobKey,
+   recruiterKey:pending.recruiterKey,recruiterAlias:pending.recruiterAlias},{frameId:0})
    .then(status=>enqueue({type:"receipt",operationId:pending.operationId,status}))
    .catch(()=>enqueue({type:"receipt",operationId:pending.operationId,status:"unknown"}))
  }

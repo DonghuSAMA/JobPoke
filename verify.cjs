@@ -68,6 +68,22 @@ async function verify(){
  await page.locator('#pages').filter({hasText:'共 0 条'}).waitFor()
  await page.click('#control')
  assert.equal(await page.innerText('#selected'),'50 / 50')
+ await page.click('#manual summary')
+ await page.fill('#input',[
+  'review1 | Java | A | 杭州 | 面议 | 未联系 | Java开发',
+  'review2 | Java | B | 杭州 | 9-15K | 未知 | Java开发',
+  'review3 | Java | C | 杭州 | 9-15K | 未联系 | 需5年经验，6年开发经验，单休'
+ ].join('\n'))
+ await page.click('#import')
+ await page.locator('#outcomes').filter({hasText:/本轮符合 1\s+待核实 1\s+排除 1/}).waitFor()
+ await page.click('#data')
+ const experience=page.locator('#causes button').filter({hasText:'经验 1'})
+ await experience.click()
+ assert.match(await page.innerText('#pages'),/共 1 条/)
+ await experience.click()
+ await page.selectOption('#filter','需核实沟通')
+ await page.waitForSelector('#results .manual')
+ assert.match(await page.innerText('#results'),/不自动联系/)
  const fixture=await ctx.newPage()
  await fixture.route('**/*',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:
  '<h1>Java开发</h1><div class="job-area">杭州</div><span class="salary">9-15K</span><div class="job-sec-text">双休，Java接口开发，与客户确认方案</div><button class="btn-startchat">立即沟通</button>'}))
@@ -99,7 +115,7 @@ async function verify(){
   const go=()=>new Promise(resolve=>window.greet({id:'demo',type:'greet',jobKey:'test01',recruiterKey:'hr1'},null,resolve))
   return [await go(),await go(),clicks]
  })
- assert.deepEqual(greeting,['confirmed','skipped',1])
+ assert.deepEqual(greeting,['skipped','skipped',0])
  const urls=['https://zhipin.com/web/geek/jobs?ka=open_joblist','https://www.zhipin.com/web/geek/jobs?ka=open_joblist','https://www.zhipin.com/web/geek/job','https://www.zhipin.com/web/geek/chat','https://other.example/web/geek/jobs']
  assert.deepEqual(await page.evaluate(async urls=>urls.map((await import('./reader.js')).isJobPage),urls),[true,true,true,false,false])
  await fixture.evaluate(()=>{
@@ -193,6 +209,25 @@ async function verify(){
   return ["","，日语 N2 必须","，外包开发","，需英语口语","，硕士优先","，每周六必须到岗","，3–5年","，5 年经验","，985院校","，仅劳务派遣"].map(extra=>judge({...job,body:job.body+extra}).outcome)
  },batch.jobs[0])
  assert.deepEqual(checks,["符合","排除","排除","排除","符合","排除","符合","排除","排除","排除"])
+ const ruleCases=await page.evaluate(async job=>{
+  const {judge}=await import('./rules.js')
+  const results=[]
+  for(const city of ['杭州•西湖区','杭州市西湖区','杭州西湖区','浙江省杭州市','杭州·西湖区·地铁附近']){
+   results.push(judge({...job,city}).outcome)
+  }
+  for(const body of ['公司深耕制造业20年','5年工龄奖','1.5年以上开发经验','本科、硕士均可','公司拥有博士后工作站','无英语口语要求','有外包项目管理经验者优先','双休，无996','工作地点：滨江区']){
+   results.push(judge({...job,body}).outcome)
+  }
+  for(const body of ['工作地点：南京鼓楼区','工作地点：杭州市或南京市','工作地点：上海']){
+   results.push(judge({...job,body}).outcome)
+  }
+  for(const body of ['本科 5年及以上','需4年工作经验','五年及以上开发经验','外包岗位，有外包项目管理经验优先']){
+   results.push(judge({...job,body}).outcome)
+  }
+  return [results,judge({...job,body:'至少5年经验（有Java经验优先）'}).outcome,
+   judge({...job,city:'杭州',listedCity:'上海'}).outcome,judge({...job,history:'未知'}).outcome]
+ },batch.jobs[0])
+ assert.deepEqual(ruleCases,[[...Array(14).fill('符合'),...Array(3).fill('待核实'),...Array(4).fill('排除')],'排除','待核实','符合'])
  const source=require("node:fs").readFileSync(dir+"/worker.js","utf8")
  const rules=require("node:fs").readFileSync(dir+"/rules.js","utf8").replaceAll("export ","")
  const fakeChrome={action:{setBadgeText(){},setBadgeBackgroundColor(){}},alarms:{get(){return true},clear(){}},notifications:{create(){}}}
@@ -213,21 +248,83 @@ async function verify(){
  const calls=[]
  fakeChrome.tabs={sendMessage:async(tab,msg)=>{calls.push(msg);return 'confirmed'}}
  const cfg={account:'auto',cities:'杭州',floor:7000,years:3,target:5}
+ const manual=await enqueue({type:'start',tab:42,cfg:{...cfg,account:'manual'}})
+ await enqueue({type:'batch',id:manual.run.binding,jobs:[batch.jobs[0]]},{tab:{id:42}})
+ assert.ok((await enqueue({type:'finish',auto:true,tab:42,jobKey:'test01'})).error)
+ await enqueue({type:'stop'})
+ assert.equal(calls.length,0)
  for(const jobKey of ['test01','test02']){
-  const {run}=await enqueue({type:'start',tab:42,cfg})
+  const {run}=await enqueue({type:'start',tab:42,cfg,continuous:true})
   await enqueue({type:'batch',id:run.binding,jobs:[{...batch.jobs[0],jobKey}]},{tab:{id:42}})
-  await enqueue({type:'finish',auto:true,tab:42,jobKey})
-  await enqueue({type:'check'})
+  await enqueue({type:'stop'})
  }
  assert.equal(calls.length,1)
+ const inspect=account=>enqueue({type:'list',account,from:'2000-01-01',to:'2100-01-01'})
+ assert.equal((await inspect('auto')).today,1)
  const serial=await enqueue({type:'start',continuous:true,tab:43,cfg:{...cfg,account:'serial',target:2}})
+ const post=fields=>enqueue({type:'batch',id:serial.run.binding,jobs:[{...batch.jobs[0],...fields}]},{tab:{id:43}})
+ await post({jobKey:'missing',history:'未知'})
+ await post({jobKey:'missing',history:'未联系',detail:false,complete:false,readError:'详情尚未稳定'})
+ await post({jobKey:'nohr',recruiterKey:''})
+ const saved=await inspect('serial')
+ assert.equal(saved.today,0)
+ const retained=saved.rows.find(r=>r.jobKey==='missing')
+ assert.deepEqual([retained.outcome,retained.history,retained.complete,retained.readError],['符合','未知',true,undefined])
  const serialJob=async(key,salaryText)=>enqueue({type:'batch',id:serial.run.binding,jobs:[{...batch.jobs[0],jobKey:key,recruiterKey:key,salaryText}]},{tab:{id:43}})
  assert.equal(await serialJob("low","5-6K"),"RUN")
  assert.equal(await serialJob("one","8-10K"),"WAIT")
  await enqueue({type:'check'})
+ await serialJob("one","8-10K")
+ assert.equal((await inspect('serial')).rows.find(r=>r.jobKey==='one').history,'已确认发送')
  assert.equal(await serialJob("two","8-10K"),"WAIT")
  assert.equal((await enqueue({type:'check'})).run.state,"OK")
  assert.deepEqual(calls.map(c=>c.jobKey),["test01","one","two"])
+ await require('./greeting-worker.cjs')(enqueue,fakeChrome,batch.jobs[0])
+ const variants=await fixture.evaluate(async()=>{
+  window.stopJobReader()
+  history.replaceState(null,'','/web/geek/job')
+  const results=[]
+  for(const key of ['hidden','changed','folded','label','multiple','nested']){
+   const description=key==='label'?'<h3>职位描述</h3><div class="new-format">Java开发</div>':
+     '<div class="jd-content">Java开发'+(key==='folded'?' 展开全文':'')+'</div>'
+   const content='<div class="job-detail-body">'+(key==='nested'?'<div class="job-detail-section"><div class="text">Java开发</div></div>':description)+'</div>'
+   document.body.innerHTML='<li class="job-card-wrapper"><a href="/job_detail/'+key+'.html" class="job-name">Java开发</a><span class="job-area">杭州</span><span class="salary" hidden>1-2K</span><span class="salary">9-15K</span></li>'+
+    '<div data-job-id="'+key+'" data-boss-id="hr"><button hidden class="btn-chat">继续沟通</button>'+
+    '<button id="main" class="'+(key==='changed'?'other':'btn-chat')+'">立即沟通</button>'+
+    (key==='multiple'?'<button class="btn-chat">立即沟通</button>':'')+content+
+    '<div class="company-intro">公司介绍 <button>展开更多</button></div>'+
+    '<div class="job-recommend"><li class="job-card-wrapper"><a href="/job_detail/other.html">推荐岗位</a><span class="salary">3-5K</span><button class="btn-chat">继续沟通</button></li></div></div>'
+   let clicks=0
+   document.querySelector('#main').onclick=()=>{
+    clicks++
+    document.body.insertAdjacentHTML('beforeend','<div class="toast">打招呼成功</div>')
+   }
+   const result=await new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>reject(Error('reader timeout '+key)),10000)
+    window.chrome.runtime.sendMessage=async m=>{
+     if(m.type==='error')reject(Error(m.reason))
+     if(m.type!=='batch')return 'RUN'
+     const job=m.jobs[0]
+     if(job.readError)reject(Error(job.readError))
+     const greet=()=>new Promise(done=>window.greet({id:key,type:'greet',jobKey:key,recruiterKey:'hr'},null,done))
+     const status=key==='hidden'||key==='multiple'?[await greet(),await greet()]:[]
+     clearTimeout(timer)
+     resolve([job.history,job.complete,job.salaryText,job.detailSalary,clicks,status])
+     return false
+    }
+    window.observe(key,true)
+   })
+   results.push(result)
+   window.stopJobReader()
+  }
+  return results
+ })
+ assert.deepEqual(variants.map(v=>v.slice(0,2)),[['未联系',true],['未联系',true],['未联系',false],['未联系',true],['未知',true],['未联系',true]])
+ assert.ok(variants.every(v=>v[2]==='9-15K'&&v[3]==='未找到薪资字段'))
+ assert.deepEqual(variants[0].slice(4),[1,['confirmed','skipped']])
+ assert.deepEqual(variants[4].slice(4),[0,['skipped','skipped']])
+ await require('./greeting-reader.cjs')(fixture,enqueue,fakeChrome)
+ await require('./greeting-dialog.cjs')(fixture)
  const sequence=await fixture.evaluate(async()=>{
   window.stopJobReader()
   const events=[]
@@ -259,7 +356,7 @@ async function verify(){
     if(m.type==='error')return resolve(m.reason)
     if(m.type==='batch'){
      const key=m.jobs[0].jobKey
-     if(key==='a'&&!m.jobs[0].readError)return resolve("unsafe match")
+     if(key==='a'&&!m.jobs[0].readError?.includes('岗位编号不一致'))return resolve("unsafe match")
      if(key!=='a'&&!m.jobs[0].complete)return resolve("missing details")
      if(key==='a')return 'RUN'
      if(key==='c'){resolve(events);return false}

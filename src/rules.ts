@@ -10,7 +10,8 @@ export function searches(cfg:{cities:string,words:string},origin:string){
  }))
 }
 export type Job = {
- detail?:boolean, readError?:string, recruiterKey?:string, detailSalary?:string,
+ detail?:boolean, readError?:string, recruiterKey?:string, detailSalary?:string, listedCity?:string,
+ recruiterAlias?:string, contactIssue?:string,
  jobKey:string, title:string, company:string, city:string, salaryText:string,
  body:string, cleanUrl:string, source:string, history:string, complete:boolean
 }
@@ -29,10 +30,21 @@ function monthlyRange(raw:string){
  if(!low||high<low||(!m[2]&&!m[4]&&low<1000))return null
  return {low,high,open:!!m[5]}
 }
+function cityName(raw:string){
+ const text=raw.normalize("NFKC").trim().replace(/^(?:浙江省?|江苏省?)[\s·•-]*/,"")
+ if(!text||/[、/或]|多地|待定|不限|^(周边|附近)/.test(text))return ""
+ const known=text.match(/^(杭州|苏州|上海)/)
+ if(known)return known[1]
+ const first=text.split(/[·•\s-]/)[0]
+ if(/市/.test(first))return first.split("市")[0]
+ return /[区县镇街道]$/.test(first)?"":first
+}
 export function prefilter(job:Job,cfg=defaults){
  const reject:string[]=[], review:string[]=[], evidence:string[]=[]
- const city=job.city.normalize("NFKC").split(/[·\s区-]/)[0].replace(/市$/,"")
- if(!city || /[、/或]|多地|待定|不限|周边|附近/.test(job.city)) review.push("工作地不明")
+ const city=cityName(job.city)
+ const listedCity=cityName(job.listedCity||"")
+ if(!city) review.push("工作地不明")
+ else if(listedCity&&listedCity!==city)review.push("工作地冲突：列表 "+job.listedCity+"，详情 "+job.city)
  else if(!cfg.cities.split(/\s+/).includes(city)) reject.push("城市："+job.city)
  const salary=job.salaryText.normalize("NFKC").replace(/[, ]/g,"").replace(/[–—]/g,"-")
  const money=monthlyRange(salary)
@@ -59,36 +71,47 @@ export function judge(job:Job,cfg=defaults){
   review.push("薪资冲突：列表 "+job.salaryText+"，详情 "+job.detailSalary)
  }
  const body=job.body.normalize("NFKC").replace(/[–—]/g,"-")
- const actual=body.match(/(?:实际工作地(?:点)?|工作地点|上班地点)[：:\s为]*([\u4e00-\u9fff]{2,3})/)
- if(actual&&!cfg.cities.split(/\s+/).some(c=>actual[1].startsWith(c)))review.push("工作地冲突："+actual[0])
+ const actual=body.match(/(?:实际工作地(?:点)?|工作地点|上班地点)[：:\s为]*([\u4e00-\u9fff、/]{2,16})/)
+ if(actual){
+  const place=cityName(actual[1])
+  const localDistrict=/^[\u4e00-\u9fff]{1,3}[区县]/.test(actual[1])
+  if(place?place!==cityName(job.city):!localDistrict)review.push("工作地冲突："+actual[0])
+ }
  const parts=body.split(/[\n，,。;；！]/).map(t=>t.trim()).filter(Boolean)
- const hard=parts.filter(s=>!/优先|加分|更佳|不要求|无需|不限|非必须/.test(s))
+ const hard=parts.map(s=>s.replace(/\([^()]*?(?:优先|加分|更佳)[^()]*\)/g,""))
+  .filter(s=>!/优先|加分|更佳|不要求|无需|不限|非必须/.test(s))
  function match(items:string[],pattern:RegExp,label:string,list=reject){
   const found=items.find(s=>pattern.test(s))
   if(found) list.push(label+"："+found.slice(0,110))
   return !!found
  }
- const outsource=parts.filter(s=>!/管理外包|对接外包|非外包|不是外包|不做外包|拒绝外包/.test(s))
+ const outsource=parts.map(s=>s.replace(/管理外包|对接外包|非外包|不是外包|不做外包|拒绝外包|无外包|外包项目管理经验/g,""))
  match(outsource,/外包/,"外包",/非外包|不是外包/.test(body)?review:reject)
  const employment=parts.map(s=>s.replace(/(?:非|不属于|不是|不涉及|不采用|无)(?:劳务派遣|派遣制|第三方签约)/g,""))
  match(employment,/劳务派遣|派遣制|第三方.{0,10}签(?:订|约|署|合同)|(?:签约|合同).{0,8}第三方/,"用工形式")
- const schedule=parts.filter(s=>!/拒绝|没有|不实行|非996|不接受/.test(s))
+ const schedule=parts.map(s=>s.replace(/(?:拒绝|没有|不实行|非|不接受|无|不搞|严禁)(?:996|单休|大小周)/g,""))
  const rest=/双休|周末休息|五天工作制|做五休二|周一至周五|每周(?:工作)?[5五]天/.test(body)
  const bad=match(schedule,/大小周|单休|做[六6]休[一1]|996|每周[六6](?:都|固定|需|必须)?(?:上班|加班|到岗)|每周(?:工作|上班)[6六]天/,"工作制",rest&&!/单双休|大小周|每周六必须/.test(body)?review:reject)
  match(schedule,/偶尔.*周六/,"偶尔加班",evidence)
- if(!/本科.*或.*[硕博]/.test(body)) match(hard,/硕士|博士|研究生及以上/,"学历")
+ const education=hard.map(s=>s.replace(/本科(?:或|、|\/)(?:硕士?|研究生|博士?)(?:均可|皆可)?|博士后工作站|博士后科研工作站/g,""))
+ match(education,/硕士|博士|研究生及以上/,"学历")
  match(hard,/985|211|双一流|名校|知名院校|重点大学/,"院校")
- if(!/英语或日语任选.*阅读/.test(body)) match(hard,/日语|韩语|德语|法语|俄语|西班牙语|葡萄牙语|小语种|JLPT/i,"外语")
- match(hard,/英[语文].{0,16}(沟通|会话|交流|口语|口试|听说|电话|会议|口头)|口语.{0,5}英语/,"英语口头交流")
- match(hard,/英[文语].{0,8}(邮件|良好|写作)|外语要求|工作语言不明/,"外语要求",review)
+ const languages=hard.map(s=>s.replace(/无(?:英语|英文|外语|日语)(?:口语|沟通|交流|听说)?要求|英语或日语任选.{0,6}阅读/g,""))
+ match(languages,/日语|韩语|德语|法语|俄语|西班牙语|葡萄牙语|小语种|JLPT/i,"外语")
+ match(languages,/英[语文].{0,16}(沟通|会话|交流|口语|口试|听说|电话|会议|口头)|口语.{0,5}英语/,"英语口头交流")
+ match(languages,/英[文语].{0,8}(邮件|良好|写作)|外语要求|工作语言不明/,"外语要求",review)
  for(const s of hard){
-  const exp=s.match(/([一二三四五六七八九十]|\d+)\s*(?:[-~至]\s*\d+)?\s*年/)
-  if(!exp||/毕业|成立|年薪|合同|年假/.test(s)) continue
-  if(/^(?:19|20)\d{2}\s*年/.test(exp[0]))continue
-  const years=Number(exp[1])||"零一二三四五六七八九十".indexOf(exp[1])
-  if(/必须|须有/.test(s)&&/锂电|行业经验/.test(s))review.push("行业经验："+s.slice(0,90))
-  if(years>cfg.years||years===cfg.years&&/超过|大于/.test(s)) reject.push("经验："+s.slice(0,90))
-  else if(years===cfg.years) evidence.push("刚好达到下限："+exp[0])
+  for(const exp of s.matchAll(/([一二三四五六七八九十]|\d+(?:\.\d+)?)\s*(?:[-~至到]\s*(?:[一二三四五六七八九十]|\d+(?:\.\d+)?))?\s*年/g)){
+   const before=s.slice(0,exp.index).trim(), after=s.slice(exp.index+exp[0].length).trim()
+   if(/^(?:19|20)\d{2}\s*年/.test(exp[0])||/^(工龄奖|假|奖|薪|内|以下|合同|一签|质保)/.test(after))continue
+   if(/(?:公司|成立|深耕|创立|团队|合同|年假|质保|不超过|最多|毕业于).{0,10}$/.test(before)&&!/要求|需有|具备|至少/.test(before))continue
+   if(!/经验|工作|开发|从业|研发|编程|项目|行业|任职|年限|至少|须有|需有|年(?:及)?以上/.test(s)&&
+      !/^(?:经验)?[\d.一二三四五六七八九十~至\-\s]+年(?:以上)?$/.test(s))continue
+   const years=Number.isNaN(Number(exp[1]))?"零一二三四五六七八九十".indexOf(exp[1]):Number(exp[1])
+   if(/必须|须有/.test(s)&&/锂电|行业经验/.test(s))review.push("行业经验："+s.slice(0,90))
+   if(years>cfg.years||years===cfg.years&&/超过|大于/.test(before)) reject.push("经验："+s.slice(0,90))
+   else if(years===cfg.years) evidence.push("刚好达到下限："+exp[0])
+  }
  }
  const dev=match(parts.filter(s=>!/无需开发|不涉及开发|不写代码/.test(s)),/Java(?!script).{0,25}(开发|编码|编写)|Spring.{0,15}开发|接口开发|开发.{0,18}(接口|模块|系统|功能)|二次开发|编写.{0,12}代码/i,"开发",evidence)
  if(!dev) {
@@ -107,7 +130,8 @@ export function judge(job:Job,cfg=defaults){
  if(first&&/仅限线下|只接受到场|不支持线上/.test(body)) review.push("面试信息冲突")
  const interview=first?(/复试.{0,4}到场|现场复试/.test(body)?"线上初试 · 复试到场":/均可|可选/.test(body)?"两种均可":"线上"):last?"线下":"未注明"
  if(!job.complete) review.push("详情未读全")
- if(job.history==="未知") review.push("沟通历史未知")
+ if(job.history==="未知") evidence.push("沟通历史未知，仅供人工核实，不自动联系")
  if(job.history==="已联系") reject.push("已有会话")
- return {outcome:reject.length?"排除":review.length?"待核实":"符合",reasons:[...reject,...review,...evidence],interview,rank:first?0:last?2:1}
+ return {outcome:reject.length?"排除":review.length?"待核实":"符合",blockers:reject.length?reject:review,
+  reasons:[...reject,...review,...evidence],interview,rank:first?0:last?2:1}
 }

@@ -1,5 +1,5 @@
 {
- "manifest_version":3,"version":"0.7.0","name":"求职助手 · 岗位筛选",
+ "manifest_version":3,"version":"0.9.3","name":"求职助手 · 岗位筛选",
  "permissions":["activeTab","scripting","storage","alarms","notifications"],
  "background":{"service_worker":"worker.js","type":"module"},
  "action":{"default_popup":"panel.html","default_title":"求职助手"},

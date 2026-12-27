@@ -5,10 +5,13 @@
 <main><div id="error" role="alert"></div><div id="settings">
 <section><strong id="step">等待开始</strong>
 <div id="metrics"><div>本轮浏览<b id="seen">0</b></div><div>今日入选<b id="selected">0</b></div><div>本轮已发<b id="sent">0</b></div></div>
+<p id="outcomes"></p>
 <label class="automatic"><input type="checkbox" id="continuous" style="width:auto"> 自动打招呼 <small>开启后会联系真实招聘者</small></label>
 <div class="actions">
 <button id="start">开始筛选</button> <button id="pause">暂停</button> <button id="resume">继续</button> <button id="stop">停止</button> <button id="finish">结算名单</button>
-</div></section>
+</div>
+<div id="checkEntry"><button id="probe">检测当前职位</button> <small>只检查沟通入口，不发送消息</small></div>
+<p id="probeResult" role="status" hidden></p></section>
 <details><summary>筛选设置 <small id="criteria"></small></summary>
 <label>账号别名<input id="account"></label><label>城市（空格分开）<input id="cities"></label>
 <div class="line"><label>最低月薪<input type="number" id="floor"></label><label>经验年限<input type="number" id="years"></label><label>每日目标<input type="number" id="target"></label></div>
@@ -20,9 +23,13 @@
 <button id="sample">填入示例</button> <button id="try">试筛</button> <button id="import">正式录入</button>
 <p>试筛不计数。正式录入后点结算，编号请沿用职位网址中的 ID。沟通状态填未联系、已联系或未知。</p><div id="preview"></div></details>
 </div><div id="records" hidden>
-<section><div class="line"><input type="date" id="from"><input type="date" id="to"><select id="filter"><option>全部</option><option>已选入</option><option>符合</option><option>待核实</option><option>排除</option><option>重复</option></select></div>
+<section><div class="line"><input type="date" id="from"><input type="date" id="to"><select id="filter"><option>全部</option><option>已选入</option><option>符合</option><option>需核实沟通</option><option>待核实</option><option>排除</option><option>重复</option></select></div>
 <input id="keyword" type="search" placeholder="搜索职位、公司、城市或岗位编号">
 <button id="week">近七天</button> <button id="today">今日</button> <button id="query">查询</button> <button id="excel">导出 Excel</button>
+<div id="breakdown" hidden>
+<div id="causes"></div>
+<small>按查询结果统计，一条记录可有多种原因，旧版只计首项。点击原因筛选，再点取消。</small>
+</div>
 <p id="stats"></p>
 <div class="grid"><table><thead><tr><th>职位 / 公司</th><th>城市</th><th>月薪</th><th>面试</th><th>结论</th><th>操作</th></tr></thead><tbody id="results"></tbody></table></div>
 <div class="pager"><span id="pages"></span><select id="size"><option value="10">10 条/页</option><option value="20">20 条/页</option><option value="50">50 条/页</option></select><button id="prev">上一页</button><button id="next">下一页</button></div></section>
