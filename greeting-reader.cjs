@@ -4,9 +4,10 @@ const assert=require('node:assert/strict')
 module.exports=async function testReader(fixture,enqueue,fakeChrome){
  const tabs=fakeChrome.tabs
  const account="reader-worker"
- const cfg={account,cities:"杭州",words:"Java",floor:7000,years:3,target:2}
+ const cfg={account,cities:"杭州",words:"Java",floor:7000,ceiling:12000,years:3,target:2}
  const {run}=await enqueue({type:'start',continuous:true,tab:97,cfg})
- const calls=[]
+ const calls=[],navigations=[]
+ const onNavigation=frame=>{if(frame===fixture.mainFrame())navigations.push(frame.url())}
  try{
   fakeChrome.tabs={...tabs,sendMessage:async(tab,message)=>{
    assert.equal(tab,97)
@@ -17,12 +18,21 @@ module.exports=async function testReader(fixture,enqueue,fakeChrome){
    }),message)
   }}
   await fixture.exposeFunction('routeJobPoke',message=>enqueue(message,{tab:{id:97},frameId:0}))
-  const result=await fixture.evaluate(async binding=>{
+  await fixture.evaluate(()=>{
    window.stopJobReader()
    history.replaceState(null,'','/web/geek/job')
-   const keys=['changed','alias','same','known']
-   const clicks=[]
-   document.body.innerHTML='<ul>'+keys.map(key=>'<li class="job-card-wrapper"><a class="job-name" href="/job_detail/'+key+'.html">Java工程师</a><span class="company-name">测试公司</span><span class="job-area">杭州</span><span class="salary">8-12K</span></li>').join('')+'</ul><div class="job-detail-box"></div>'
+  })
+  fixture.on('framenavigated',onNavigation)
+  const result=await fixture.evaluate(async binding=>{
+   // Two separate listings with matching labels, plus a second link to the first ID.
+   const keys=['changed','lowA','lowB','lowA','alias','same','known']
+   const clicks=[],cardClicks=[]
+   document.body.innerHTML='<ul>'+keys.map((key,i)=>{
+    const low=key.startsWith('low')
+    return '<li class="job-card-wrapper"><a class="job-name" href="/job_detail/'+key+'.html?slot='+i+'">'+
+     (low?'ERP/MES运行维护员':'Java工程师')+'</a><span class="company-name">测试公司</span><span class="job-area">杭州</span>'+
+     '<span class="salary">'+(low?'5–6K':'8-12K')+'</span></li>'
+   }).join('')+'</ul><div class="job-detail-box"></div>'
    const panel=document.querySelector('.job-detail-box')
    function open(key){
     panel.innerHTML='<div class="job-detail-body" data-job-id="'+key+'"><div class="job-sec-text">Java开发，双休</div></div>'+
@@ -43,7 +53,10 @@ module.exports=async function testReader(fixture,enqueue,fakeChrome){
     if(key==='known')setTimeout(render,1300)
     else render()
    }
-   for(const [i,card] of [...document.querySelectorAll('li')].entries())card.onclick=()=>open(keys[i])
+   for(const [i,card] of [...document.querySelectorAll('li')].entries())card.onclick=()=>{
+    cardClicks.push(keys[i])
+    open(keys[i])
+   }
    open('changed')
    const detect=()=>window.observe('probe',false,null,true)
    const employer=document.querySelector('li .company-name')
@@ -84,7 +97,7 @@ module.exports=async function testReader(fixture,enqueue,fakeChrome){
      const state=await window.routeJobPoke(msg)
      if(!state||msg.type==='end'){
       clearTimeout(timeout)
-      resolve({probe,afterProbe,clicks,navigation,disabled,existing,conflict,anonymous,named,hiddenCompany})
+      resolve({probe,afterProbe,clicks,cardClicks,navigation,disabled,existing,conflict,anonymous,named,hiddenCompany})
      }
      return state
     }
@@ -100,14 +113,27 @@ module.exports=async function testReader(fixture,enqueue,fakeChrome){
   assert.match(result.conflict,/编号冲突/)
   assert.match(result.anonymous,/缺少可核对的招聘者姓名/)
   assert.equal(result.afterProbe,0)
+  assert.deepEqual(navigations,[])
+  assert.deepEqual(result.cardClicks,['alias','same','known'])
   assert.deepEqual(result.clicks,['alias','known'])
   assert.deepEqual(calls,['changed','alias','known'])
   const saved=await enqueue({type:'list',account,from:'2000-01-01',to:'2100-01-01'})
   assert.deepEqual([saved.run.sent,saved.today,saved.run.state],[2,2,'OK'])
+  // The reader skips repeated links within one scan before they reach the worker.
+  assert.deepEqual([saved.run.count,saved.run.screened,saved.run.repeats],[6,2,0])
+  const excluded=saved.rows.filter(row=>row.outcome==='排除')
+  assert.deepEqual(excluded.map(row=>row.jobKey).sort(),['lowA','lowB'])
+  for(const row of excluded){
+   assert.equal(row.title,'ERP/MES运行维护员')
+   assert.match(row.reasons[0],/^列表初筛 · 薪资不足：5-6K$/)
+   assert.equal(row.detail,false)
+   assert.equal(row.selectedDay,undefined)
+  }
   assert.match(saved.rows.find(row=>row.jobKey==='same').history,/已有沟通记录/)
   assert.match(saved.rows.find(row=>row.jobKey==='changed').history,/页面变化，已跳过/)
   console.log('Reader to worker greeting flow passed')
  }finally{
+  fixture.off('framenavigated',onNavigation)
   fakeChrome.tabs=tabs
   await enqueue({type:'stop'})
  }

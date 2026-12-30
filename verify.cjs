@@ -1,12 +1,195 @@
 const {chromium}=require('playwright-core')
 const assert=require('node:assert/strict')
-const dir=require('node:path').resolve('outputs/dist')
+const fs=require('node:fs')
+const path=require('node:path')
+const dir=path.resolve('outputs/dist')
 const Excel=require("exceljs")
+async function checkPreferences(page){
+ const legacy={account:'既有账号',floor:7300,years:3,target:50,words:'原关键词',cities:'  苏州  杭州 苏州 ',otherOption:'保留'}
+ const saved=()=>page.evaluate(async()=>(await chrome.storage.local.get('cfg')).cfg)
+ const reopen=async()=>{
+  await page.reload()
+  await page.locator('#step').filter({hasText:'打开 BOSS'}).waitFor()
+  await page.click('#preferences > summary')
+ }
+ await page.evaluate(cfg=>chrome.storage.local.set({cfg}),legacy)
+ await reopen()
+ assert.equal(await page.locator('#account').count(),0)
+ assert.equal(await page.inputValue('#ceiling'),'')
+ assert.equal(await page.inputValue('#floor'),'7300')
+ const cities=()=>page.locator('#selectedCities button').evaluateAll(items=>items.map(b=>b.getAttribute('aria-label')))
+ assert.deepEqual(await cities(),['移除苏州','移除杭州'])
+ assert.deepEqual(await saved(),legacy)
+ await page.getByRole('button',{name:'移除苏州'}).click()
+ assert.deepEqual(await cities(),['移除杭州'])
+ await page.getByRole('button',{name:'移除杭州'}).click()
+ const invalid=async text=>{
+  await page.click('#save')
+  await page.locator('#settingsError').filter({hasText:text}).waitFor()
+  assert.deepEqual(await saved(),legacy)
+ }
+ await invalid('至少选择')
+ await page.fill('#citySearch','未知')
+ await invalid('支持的城市')
+ await page.fill('#citySearch','杭')
+ assert.equal(await page.locator('#cityOptions button').count(),1)
+ await page.getByRole('button',{name:'添加杭州'}).click()
+ await page.fill('#citySearch','上海 杭州 上海')
+ assert.deepEqual(await cities(),['移除杭州','移除上海'])
+ await page.fill('#citySearch','苏')
+ await page.press('#citySearch','Enter')
+ assert.deepEqual(await cities(),['移除杭州','移除上海','移除苏州'])
+ await page.getByRole('button',{name:'移除苏州'}).click()
+ await page.fill('#words','Java开发 MES')
+ for(const ceiling of ['-1','7299','8200.5']){
+  await page.fill('#ceiling',ceiling)
+  await invalid('最高月薪')
+ }
+ await page.fill('#ceiling','12000')
+ await page.fill('#floor','')
+ await invalid('最低月薪')
+ await page.fill('#floor','7300')
+ await page.click('#save')
+ await page.locator('#saved').filter({hasText:'已保存'}).waitFor()
+ const expected={...legacy,cities:'杭州 上海',words:'Java开发 MES'}
+ assert.deepEqual(await saved(),{...expected,ceiling:12000})
+ await reopen()
+ assert.equal(await page.inputValue('#ceiling'),'12000')
+ assert.deepEqual(await cities(),['移除杭州','移除上海'])
+ assert.match(await page.textContent('#groups'),/4 个搜索组合/)
+ await page.locator('#preferences').screenshot({path:'work/settings-preview.png'})
+ await page.fill('#ceiling','')
+ await page.click('#save')
+ await page.locator('#saved').filter({hasText:'已保存'}).waitFor()
+ assert.deepEqual(await saved(),expected)
+ await page.reload()
+ await page.locator('#step').filter({hasText:'打开 BOSS'}).waitFor()
+ assert.equal(await page.inputValue('#ceiling'),'')
+ console.log('Preference compatibility checks passed')
+}
+
+async function checkLogPanel(page){
+ await page.evaluate(async()=>{
+  const {cfg}=await chrome.storage.local.get('cfg')
+  const {run}=await chrome.runtime.sendMessage({type:'list',account:cfg.account,from:'2000-01-01',to:'2100-01-01'})
+  const db=await new Promise((ok,fail)=>{
+   const req=indexedDB.open('boss_job_helper')
+   req.onsuccess=()=>ok(req.result)
+   req.onerror=()=>fail(req.error)
+  })
+  const tx=db.transaction('events','readwrite')
+  const legacy={eventId:'old',runId:run.runId,occurredAt:Date.now(),day:run.day,code:'!',reason:'模拟旧版报错'}
+  tx.objectStore('events').add(legacy)
+  tx.objectStore('events').add({...legacy,eventId:'other',runId:'another',accountKey:'其他账号',reason:'其他账号报错'})
+  await new Promise((ok,fail)=>{tx.oncomplete=ok;tx.onabort=()=>fail(tx.error)})
+  db.close()
+ })
+ await page.click('#logs')
+ await page.locator('#logRows').filter({hasText:'模拟旧版报错'}).waitFor()
+ assert.equal(await page.textContent('#logWarning'),'')
+ assert.doesNotMatch(await page.textContent('#logRows'),/其他账号报错/)
+ await page.evaluate(()=>{
+  const send=chrome.runtime.sendMessage.bind(chrome.runtime)
+  window.restoreSend=()=>{chrome.runtime.sendMessage=send}
+  chrome.runtime.sendMessage=m=>m.type==='logs'?Promise.resolve({run:{}}):send(m)
+ })
+ await page.click('#logRefresh')
+ await page.locator('#logWarning').filter({hasText:'已直接读取本地记录'}).waitFor()
+ assert.match(await page.textContent('#logRows'),/模拟旧版报错/)
+ assert.doesNotMatch(await page.textContent('#logRows'),/其他账号报错/)
+ await page.evaluate(()=>window.restoreSend())
+ await page.click('#control')
+ console.log('Current and legacy log panel checks passed')
+}
+async function checkResumePanel(page,jobTab,tab){
+ // Only the isolated fixture tab is bound. Never ask Chrome to navigate or inject into a site.
+ const saved=await page.evaluate(async tab=>{
+  const {cfg}=await chrome.storage.local.get("cfg")
+  const test={...cfg,account:"模拟恢复"}
+  await chrome.storage.local.set({cfg:test})
+  await chrome.runtime.sendMessage({type:"start",tab,cfg:test,continuous:true})
+  await chrome.runtime.sendMessage({type:"error",reason:"已离开职位搜索页，请返回原页后点击继续"})
+  return cfg
+ },tab)
+ await page.reload()
+ const state=text=>page.locator("#state").filter({hasText:text}).waitFor()
+ await state("需要处理")
+ const auto=page.locator("#continuous")
+ assert.ok(await auto.isChecked())
+ assert.match(await page.textContent("#resume"),/打招呼/)
+ assert.ok(await page.isHidden("#start"))
+ await page.evaluate(tab=>{
+  const send=chrome.runtime.sendMessage.bind(chrome.runtime)
+  window.starts=[]
+  chrome.tabs.query=async()=>[{id:tab,url:"https://www.zhipin.com/web/geek/job"}]
+  chrome.runtime.sendMessage=m=>{
+   if(m.type!=="start")return send(m)
+   window.starts.push(m)
+   return send({...m,origin:""})
+  }
+ },tab)
+ const confirm=async()=>{
+  await page.click("#resume")
+  await page.click("#approveResume")
+  await state("运行中")
+ }
+ await page.click("#resume")
+ await page.waitForSelector("#confirmResume[open]")
+ await page.keyboard.press("Escape")
+ assert.equal(await page.evaluate(()=>window.starts.length),0)
+ assert.ok(await auto.isChecked())
+ await confirm()
+ assert.ok(await auto.isChecked())
+ await page.click("#pause")
+ await state("已暂停")
+ await auto.uncheck()
+ await page.click("#data")
+ await page.click("#control")
+ assert.ok(!await auto.isChecked(),"刷新不覆盖手动选择")
+ await confirm()
+ assert.ok(!await auto.isChecked())
+ await page.click("#pause")
+ await state("已暂停")
+ await auto.check()
+ await confirm()
+ const requests=await page.evaluate(()=>window.starts)
+ assert.deepEqual(requests.map(m=>[m.continuous,m.confirmed]),[[true,true],[false,true],[true,true]])
+ assert.equal(new Set(requests.map(m=>m.runId)).size,1)
+ assert.equal(new Set(requests.map(m=>m.binding)).size,3)
+ // No receiver in fixture.html -> an unknown receipt in the test database.
+ const binding=await page.evaluate(async()=>(await chrome.runtime.sendMessage({type:"check"})).run.binding)
+ await jobTab.evaluate(id=>chrome.runtime.sendMessage({type:"batch",id,jobs:[{
+  jobKey:"receipt-test",title:"Java开发工程师",company:"模拟",city:"杭州",body:"负责Java开发",
+  detail:true,complete:true,source:"模拟",salaryText:"8-10K",history:"未联系",recruiterKey:"mock-hr"
+ }]}),binding)
+ await page.click("#data")
+ for(const filter of ["本轮符合无确认记录","需核实沟通"]){
+  await page.selectOption("#filter",filter)
+  await page.locator("#results .manual").filter({hasText:"不会重发"}).waitFor()
+ }
+ await page.click("#results button")
+ assert.match(await page.innerText("#results"),/职位编号 receipt-test .*判定时模式 连续筛选并打招呼/)
+ await page.click("#control")
+ await state("需要处理")
+ await page.click("#stop")
+ await state("未运行")
+ assert.ok(!await auto.isChecked(),"停止后不能继承上轮授权")
+ await page.evaluate(cfg=>chrome.storage.local.set({cfg}),saved)
+ await page.reload()
+ await page.locator("#step").filter({hasText:"打开 BOSS"}).waitFor()
+ console.log("Popup resume, explicit consent and unknown receipt checks passed")
+}
 async function verify(){
  await require('./simulation.cjs')()
- const profile=require('node:path').resolve('work/browser-'+Date.now())
- const child=require('node:child_process').spawn('C:/Program Files/Google/Chrome/Application/chrome.exe',
-  ['--headless=new','--no-first-run','--no-default-browser-check','--user-data-dir='+profile,'--remote-debugging-pipe','--remote-debugging-port=0','--enable-unsafe-extension-debugging'],
+ fs.mkdirSync('work',{recursive:true})
+ const profile=fs.mkdtempSync(path.resolve('work/browser-'))
+ const testDir=path.join(profile,'test-extension')
+ fs.cpSync(dir,testDir,{recursive:true})
+ fs.writeFileSync(path.join(testDir,'fixture.html'),'<!doctype html><title>模拟职位页</title>')
+ const executable=process.env.CHROME_PATH||(process.platform==='darwin'
+  ?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':'C:/Program Files/Google/Chrome/Application/chrome.exe')
+ const child=require('node:child_process').spawn(executable,
+  ['--headless=new','--no-first-run','--no-default-browser-check','--disable-background-networking','--user-data-dir='+profile,'--remote-debugging-pipe','--remote-debugging-port=0','--enable-unsafe-extension-debugging'],
   {windowsHide:true,stdio:['ignore','ignore','ignore','pipe','pipe']})
  try{
  const endpoint=require('node:path').join(profile,'DevToolsActivePort')
@@ -18,28 +201,45 @@ async function verify(){
  const session=await instance.newBrowserCDPSession()
  const browser=await session.send('Browser.getVersion')
  console.log(browser.product)
- const extension=await session.send('Extensions.loadUnpacked',{path:dir})
+ const extension=await session.send('Extensions.loadUnpacked',{path:testDir})
+ await ctx.route(/^https?:/,route=>route.abort())
  page.setDefaultTimeout(5000)
  page.on('pageerror',e=>console.error(e.message))
  await page.goto('chrome-extension://'+extension.id+'/panel.html')
  const worker=ctx.serviceWorkers().find(w=>w.url().includes(extension.id))||await ctx.waitForEvent('serviceworker',{timeout:8000})
  await page.locator('#step').filter({hasText:'打开 BOSS'}).waitFor()
  await page.locator('body').screenshot({path:'work/home-preview.png'})
- await page.click('#manual summary')
- await page.click('#sample')
- await page.click('#try')
- await page.waitForSelector('#preview article')
- assert.match(await page.innerText('#preview'),/薪资上限达标/)
- const list=Array.from({length:52},(_,i)=>'id'+i+' | Java工程师 | =1+1 | 杭州 | 9-15K | 未联系 | 双休，Java接口开发，与客户确认方案，'+(i===51?'可视频面试':'仅限线下面试'))
- await page.fill('#input',[...list,list[0]].join('\n'))
- await page.click('#import')
+ assert.equal(await page.locator('#manual,#input,#sample,#try,#import,#preview').count(),0)
+ assert.equal(await page.locator('textarea').count(),1)
+ await checkPreferences(page)
+ // Only the isolated test copy contains this page. Exercise the normal bound-tab batch path.
+ const jobTab=await ctx.newPage()
+ await jobTab.goto('chrome-extension://'+extension.id+'/fixture.html')
+ const tab=await jobTab.evaluate(async()=>(await chrome.tabs.getCurrent()).id)
+ await checkResumePanel(page,jobTab,tab)
+ async function screenJobs(jobs){
+  const binding=await page.evaluate(async tab=>{
+   const {cfg}=await chrome.storage.local.get('cfg')
+   const {run}=await chrome.runtime.sendMessage({type:'start',tab,cfg,continuous:false})
+   return run.binding
+  },tab)
+  const accepted=await jobTab.evaluate(({id,jobs})=>chrome.runtime.sendMessage({type:'batch',id,jobs}),{id:binding,jobs})
+  assert.equal(accepted,true)
+  await jobTab.evaluate(id=>chrome.runtime.sendMessage({type:'end',id}),binding)
+  await page.reload()
+ }
+ const job={title:'Java工程师',company:'=1+1',city:'杭州',salaryText:'9-15K',history:'未联系',
+  source:'模拟职位页',body:'Java开发',complete:true,cleanUrl:''}
+ const list=Array.from({length:52},(_,i)=>({...job,jobKey:'id'+i,
+  body:'双休，Java接口开发，与客户确认方案，'+(i===51?'可视频面试':'仅限线下面试')}))
+ await screenJobs([...list,list[0]])
  await page.getByText("已暂停",{exact:true}).waitFor()
- await page.reload()
- await page.getByText("已暂停",{exact:true}).waitFor()
+ assert.match(await page.textContent('#counts'),/本轮浏览 52 .*重复 1/)
  await page.click('#finish')
  await page.getByText("已完成",{exact:true}).waitFor()
- console.log(await page.innerText('#counts'),await page.innerText('#stats'))
- assert.match(await page.innerText('#stats'),/已选入 50/)
+ await checkLogPanel(page)
+ console.log(await page.textContent('#counts'),await page.textContent('#stats'))
+ assert.match(await page.textContent('#stats'),/已选入 50/)
  await page.click('#data')
  assert.match(await page.locator('#results tr').first().innerText(),/线上/)
  await page.click('#next')
@@ -58,6 +258,8 @@ async function verify(){
  assert.equal(book.worksheets.length,3)
  assert.equal(book.worksheets[1].rowCount,53)
  assert.equal(book.worksheets[1].getCell('D2').value,'=1+1')
+ assert.equal(book.worksheets[1].getCell('Q2').value,book.worksheets[0].getCell('A2').value)
+ assert.equal(book.worksheets[1].getCell('R2').value,'仅筛选')
  await page.click('#clear')
  await page.waitForSelector('#confirmClear[open]')
  assert.match(await page.innerText('#scope'),/52 条/)
@@ -68,13 +270,11 @@ async function verify(){
  await page.locator('#pages').filter({hasText:'共 0 条'}).waitFor()
  await page.click('#control')
  assert.equal(await page.innerText('#selected'),'50 / 50')
- await page.click('#manual summary')
- await page.fill('#input',[
-  'review1 | Java | A | 杭州 | 面议 | 未联系 | Java开发',
-  'review2 | Java | B | 杭州 | 9-15K | 未知 | Java开发',
-  'review3 | Java | C | 杭州 | 9-15K | 未联系 | 需5年经验，6年开发经验，单休'
- ].join('\n'))
- await page.click('#import')
+ await screenJobs([
+  {...job,jobKey:'review1',company:'A',salaryText:'面议'},
+  {...job,jobKey:'review2',company:'B',history:'未知'},
+  {...job,jobKey:'review3',company:'C',body:'需5年经验，6年开发经验，单休'}
+ ])
  await page.locator('#outcomes').filter({hasText:/本轮符合 1\s+待核实 1\s+排除 1/}).waitFor()
  await page.click('#data')
  const experience=page.locator('#causes button').filter({hasText:'经验 1'})
@@ -230,15 +430,21 @@ async function verify(){
  assert.deepEqual(ruleCases,[[...Array(14).fill('符合'),...Array(3).fill('待核实'),...Array(4).fill('排除')],'排除','待核实','符合'])
  const source=require("node:fs").readFileSync(dir+"/worker.js","utf8")
  const rules=require("node:fs").readFileSync(dir+"/rules.js","utf8").replaceAll("export ","")
+ const logging=require("node:fs").readFileSync(dir+"/run-log.js","utf8").replaceAll("export ","")
  const fakeChrome={action:{setBadgeText(){},setBadgeBackgroundColor(){}},alarms:{get(){return true},clear(){}},notifications:{create(){}}}
- const enqueue=new Function("chrome","indexedDB","crypto",rules+"\n"+reader+"\n"+source.slice(source.indexOf("const schema"),source.indexOf("chrome.runtime.onMessage"))+"\nreturn enqueue")(fakeChrome,require("fake-indexeddb").indexedDB,require("node:crypto"))
+ const enqueue=new Function("chrome","indexedDB","crypto",rules+"\n"+reader+"\n"+logging+"\n"+source.slice(source.indexOf("const schema"),source.indexOf("chrome.runtime.onMessage"))+"\nreturn enqueue")(fakeChrome,require("fake-indexeddb").indexedDB,require("node:crypto"))
  const isolation=await (async job=>{
   const cfg={account:'测试账号',cities:'杭州',floor:7000,years:3,target:1}
+  assert.ok((await enqueue({type:'start',tab:-1,cfg})).error)
   const first=await enqueue({type:'start',tab:300,cfg})
   const old={type:'batch',id:first.run.binding,jobs:[job]}
+  assert.equal(await enqueue(old),false)
+  assert.equal(await enqueue({...old,type:'beat'}),false)
+  assert.equal(await enqueue({type:'screen',job}),false)
+  assert.equal((await enqueue({type:'check'})).run.count,0)
   const wrong=await enqueue(old,{tab:{id:301}})
   await enqueue({type:'lost',tab:300})
-  const second=await enqueue({type:'start',tab:300,cfg,resume:true})
+  const second=await enqueue({type:'start',tab:300,cfg,resume:true,continuous:false,runId:first.run.runId,binding:first.run.binding})
   const late=await enqueue(old,{tab:{id:300}})
   const accepted=await enqueue({...old,id:second.run.binding},{tab:{id:300}})
   const finished=await enqueue({type:'finish'})
@@ -248,8 +454,8 @@ async function verify(){
  const calls=[]
  fakeChrome.tabs={sendMessage:async(tab,msg)=>{calls.push(msg);return 'confirmed'}}
  const cfg={account:'auto',cities:'杭州',floor:7000,years:3,target:5}
- const manual=await enqueue({type:'start',tab:42,cfg:{...cfg,account:'manual'}})
- await enqueue({type:'batch',id:manual.run.binding,jobs:[batch.jobs[0]]},{tab:{id:42}})
+ const filterOnly=await enqueue({type:'start',tab:42,cfg:{...cfg,account:'filterOnly'}})
+ await enqueue({type:'batch',id:filterOnly.run.binding,jobs:[batch.jobs[0]]},{tab:{id:42}})
  assert.ok((await enqueue({type:'finish',auto:true,tab:42,jobKey:'test01'})).error)
  await enqueue({type:'stop'})
  assert.equal(calls.length,0)
@@ -429,8 +635,8 @@ async function verify(){
  await reloadGroup()
  assert.notEqual(bindings.at(-1),first.binding)
  assert.equal(await enqueue({type:"poll",id:first.binding},sender),false)
- await enqueue({type:"pause"})
- await enqueue({...task,resume:true})
+ const {run:paused}=await enqueue({type:"pause"})
+ await enqueue({...task,resume:true,continuous:false,runId:paused.runId,binding:paused.binding})
  await reloadGroup()
  await enqueue({type:"lost",tab:45,loading:true})
  const away=await enqueue({type:"loaded",tab:45,url:"https://www.zhipin.com/web/geek/chat"})

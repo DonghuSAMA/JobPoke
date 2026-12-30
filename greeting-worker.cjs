@@ -10,9 +10,9 @@ module.exports=async function testWorker(enqueue,fakeChrome,job){
   return reply
  }}
  let run
- const start=async(account,target=5)=>{
+ const start=async(account,target=5,options={})=>{
   await enqueue({type:"stop"})
-  const cfg={account,cities:"杭州",words:"Java",floor:7000,years:3,target}
+  const cfg={account,cities:"杭州",words:"Java",floor:7000,years:3,target,...options}
   run=(await enqueue({type:"start",continuous:true,tab:98,cfg})).run
   assert.equal(run.state,"RUN")
  }
@@ -84,6 +84,27 @@ module.exports=async function testWorker(enqueue,fakeChrome,job){
   const blocked=await inspect()
   assert.deepEqual([blocked.run.state,blocked.run.sent,blocked.today],["!",1,1])
   assert.match(blocked.run.step,/弹窗未关闭/)
+
+  await start("test-relevance",1,{ceiling:12000,words:"Java开发 MES ERP WMS"})
+  const before=calls.length
+  reply="confirmed"
+  const decide=(jobKey,title,body)=>enqueue({type:"batch",id:run.binding,jobs:[{
+   ...job,jobKey,title,body,source:"杭州 MES",tags:"3–5年\nMES开发",salaryText:"12–13K",detailSalary:"12-13K",
+   recruiterKey:"shared-recruiter"
+  }]},{tab:{id:98},frameId:0})
+  assert.equal(await decide("gpu","售后维修工程师（GPU板卡维修）",
+   "负责GPU板卡售后维修和RMA。不要求独立开发测试程序。加分项：ERP/WMS/MES/售后工单系统。"),"RUN")
+  assert.equal(await decide("unclear","技术员","客户培训。加分项：\nMES实施和ERP开发"),"RUN")
+  assert.equal(await decide("line","食品流水线组长","负责生产线排班，使用MES报工"),"RUN")
+  const filtered=await inspect()
+  assert.deepEqual([filtered.today,filtered.run.sent||0,calls.length],[0,0,before])
+  assert.deepEqual(Object.fromEntries(filtered.rows.map(row=>[row.jobKey,row.outcome])),
+   {gpu:"排除",unclear:"待核实",line:"排除"})
+  assert.ok(filtered.rows.every(row=>!("body" in row)&&!("tags" in row)))
+  assert.equal(await decide("real-mes","系统工程师","负责MES系统部署与上线"),"WAIT")
+  const accepted=await inspect()
+  assert.deepEqual([accepted.today,accepted.run.sent,accepted.run.state],[1,1,"OK"])
+  assert.deepEqual(calls.slice(before).map(c=>c.message.jobKey),["real-mes"])
   console.log("Worker greeting checks passed")
  }finally{
   fakeChrome.tabs=tabs
