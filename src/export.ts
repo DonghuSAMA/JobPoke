@@ -18,7 +18,7 @@ export async function download(data,rows){
  }
  const stamp=ms=>new Date(ms).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai"})
  sheet("任务汇总","任务 日期 模式 状态 目标 浏览 重复 进度",data.runs.map(r=>[r.runId,r.day,r.mode,r.state,r.cfg.target,r.count,r.repeats,r.step]))
- sheet("岗位明细","北京时间 编号 职位 公司 城市 薪资 结论 面试 选入日 依据 沟通 来源 重复 链接 首次入池 招聘者",rows.map(j=>[stamp(j.decidedAt),j.jobKey,j.title,j.company,j.city,j.salaryText,j.outcome,j.interview,j.selectedDay,j.reasons.join(" / "),j.history,j.sources.join(", "),j.repeatCount,j.cleanUrl,stamp(j.firstQueuedAt),j.recruiterName]))
+ sheet("岗位明细","北京时间 编号 职位 公司 城市 薪资 结论 面试 选入日 依据 沟通 来源 重复 链接 首次入池 招聘者 任务编号 判定时模式",rows.map(j=>[stamp(j.decidedAt),j.jobKey,j.title,j.company,j.city,j.salaryText,j.outcome,j.interview,j.selectedDay,j.reasons.join(" / "),j.history,j.sources.join(", "),j.repeatCount,j.cleanUrl,stamp(j.firstQueuedAt),j.recruiterName,j.runId,j.screeningMode]))
  sheet("运行提醒","北京时间 任务 状态 原因",data.events.map(e=>[stamp(e.occurredAt),e.runId,e.code,e.reason]))
  const url=URL.createObjectURL(new Blob([await book.xlsx.writeBuffer()]))
  const a=document.createElement("a")

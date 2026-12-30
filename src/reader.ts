@@ -21,6 +21,21 @@ export function observe(id:string,continuous=false,group?:{city:string,code:stri
  const fields=(root:Element|Document,selector:string)=>Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(shown)
  const find=(root:Element|Document,selector:string)=>fields(root,selector).find(n=>n.innerText?.trim())?.innerText.trim()||""
  const send=(type:string,extra={})=>chrome.runtime.sendMessage({type,id,...extra})
+ function failure(error:unknown,source:string,trigger:string){
+  // Injected stack frames can contain the full job URL. Keep only function names and positions.
+  const reason=(error instanceof Error&&error.message||"页面读取异常").replace(/\b[\w-]+:\/\/\S+|<[^>]*>/g,"[已隐藏]").slice(0,500)
+  const stack=(error instanceof Error&&error.stack||"").split("\n").slice(1,9).flatMap(line=>{
+   const frame=line.match(/^\s*at\s+(?:async )?(?:([\w$.]+) \()?.*?:(\d+):(\d+)\)?$/)
+   return frame?["at "+(frame[1]||"observe")+":"+frame[2]+":"+frame[3]]:[]
+  }).join("\n")
+  return {reason,source,trigger,stack}
+ }
+ async function diagnostic(report:ReturnType<typeof failure>){
+  try{
+   if(await send("diagnostic",report))return
+  }catch{ /* The extension context may already be gone. */ }
+  console.error("[JobPoke]",report)
+ }
  const invalid=/[\uE000-\uF8FF\uFFFD□\u{F0000}-\u{10FFFF}]/u
  const digits=new Map<string,string>()
  const templates:{digit:string,shape:number[]}[]=[]
@@ -592,6 +607,7 @@ export function observe(id:string,continuous=false,group?:{city:string,code:stri
   const ready=async()=>valid()&&await send("poll")==="RUN"&&valid()
   let last:HTMLElement|undefined
   let empty=0
+  let stage="核对搜索条件"
   try{
    if(group){
     for(let i=0;i<20&&!stopped;i++){
@@ -600,7 +616,7 @@ export function observe(id:string,continuous=false,group?:{city:string,code:stri
      if(searchMatches()&&/没有找到相关职位|暂无相关职位|没有符合条件的职位/.test(document.body.innerText)&&!blocked()){
       await nativeFilters(ready)
       if(document.querySelector(cardSelector))break
-      await send("end")
+      await send("end",{detail:"页面提示无搜索结果"})
       return
      }
      await sleep(400)
@@ -609,12 +625,13 @@ export function observe(id:string,continuous=false,group?:{city:string,code:stri
     await nativeFilters(ready)
    }
    while(await ready()){
+    stage="读取职位列表"
     const links=Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/job_detail/"]'))
      .filter(a=>a.closest(cardSelector)&&shown(a)&&jobPath(a))
     let link=links.find(a=>!visited.has(jobPath(a)!))
     if(!link){
      if(!last)throw Error("未识别职位列表，请检查当前页面")
-     if(++empty>3){await send("end");return}
+     if(++empty>3){await send("end",{detail:"连续 4 次未找到新职位卡片"});return}
      last.scrollIntoView({block:"start"})
      await sleep(1200)
      continue
@@ -633,6 +650,7 @@ export function observe(id:string,continuous=false,group?:{city:string,code:stri
     const screening=await send("screen",{job:listed})
     if(screening==="SKIP"){visited.add(key);continue}
     if(screening!=="RUN"||!valid())break
+    stage="切换并读取职位详情"
     const detail=()=>anchor(key).box
     if(!detail()){
      const item=card.querySelector<HTMLElement>(".job-card-body,.job-card-box")||card
@@ -684,6 +702,7 @@ export function observe(id:string,continuous=false,group?:{city:string,code:stri
      last=card
     }
     // The recruiter and the action bar frequently hydrate after the job text.
+    stage="复核沟通入口和薪资"
     let info=connection(box,card,key)
     for(let attempt=0;attempt<4&&info.action.history!=="已联系"&&
         (info.action.history==="未知"||info.who.issue);attempt++){
@@ -717,18 +736,26 @@ export function observe(id:string,continuous=false,group?:{city:string,code:stri
      salaryText:cardReadable||!/^\d/.test(salary)?listed.salaryText:salary,detailSalary:salary,source:group?group.city+" "+group.word:"连续筛选",
      cleanUrl:location.origin+link.pathname,detail:true,recruiterKey,recruiterAlias,contactIssue,
      complete:description.complete,history:action.history,
-     body:find(box,".job-info,.job-tags,.tag-list")+"\n"+tags+"\n"+description.text}
+     tags:find(box,".job-info,.job-tags,.tag-list")+"\n"+tags,body:description.text}
     visited.add(key)
+    stage="提交筛选结果"
     let status=await send("batch",{jobs:[job]})
     while(!stopped&&status==="WAIT"){
+     stage="等待回执"
      await sleep(600)
      status=await send("poll")
     }
     if(status!=="RUN")return
     await sleep(900)
    }
-   if(!stopped&&issue())await send("error",{reason:issue()})
-  }catch(e){if(!stopped)await send("error",{reason:e.message}).catch(()=>{})}
+   if(!stopped&&issue())await send("error",{reason:issue(),source:"列表读取",trigger:"核对搜索条件",stack:""})
+  }catch(e){
+   if(!stopped){
+    const report=failure(e,"列表读取",stage)
+    try{await send("error",report)}
+    catch{void diagnostic({...report,trigger:stage+"（异常上报失败）"})}
+   }
+  }
   finally{stop()}
  }
  async function read(beat=false){
@@ -736,7 +763,7 @@ export function observe(id:string,continuous=false,group?:{city:string,code:stri
   busy=true
   try{
    if(!/^\/(?:web\/geek\/jobs?(?:\/|$)|job_detail\/)/.test(location.pathname)||blocked()){
-    await send("error",{reason:blocked()||"已离开职位页"})
+    await send("error",{reason:blocked()||"已离开职位页",source:"详情读取",trigger:"检查页面状态",stack:""})
     return stop()
    }
    const jobs=[]
@@ -766,10 +793,13 @@ export function observe(id:string,continuous=false,group?:{city:string,code:stri
     if(seen.size>500)seen.delete(seen.keys().next().value)
     jobs.push({jobKey:key,title,company:find(box,".company-name,.sider-company a,.brand-name,.boss-name .company,.company-info .name"),city,salaryText,recruiterKey,recruiterName:recruiterName(box),detail,
      cleanUrl:"https://www.zhipin.com"+path,source,history:action.history,
-     complete:description.complete,body:find(box,".job-banner .info-primary p,.tag-list,.job-tags")+"\n"+description.text})
+     complete:description.complete,tags:find(box,".job-banner .info-primary p,.tag-list,.job-tags"),body:description.text})
    }
    if(jobs.length||beat) if(!await send(jobs.length?"batch":"beat",{jobs}))stop()
-  }catch{stop()}finally{busy=false}
+  }catch(e){
+   stop()
+   void diagnostic(failure(e,"详情读取",beat?"首次或定时读取":"页面变化后读取"))
+  }finally{busy=false}
  }
  let timer:number
  const observer=new MutationObserver(()=>{
@@ -815,7 +845,14 @@ export function observe(id:string,continuous=false,group?:{city:string,code:stri
   if(matches.length===1)return matches[0]
   return matches.length?"多个岗位同时可见，无法唯一确认":"请在职位列表选中一个岗位并等详情加载完成"
  }
- const interval=setInterval(()=>continuous||group?send("beat").catch(stop):read(true),30000)
+ const interval=setInterval(async()=>{
+  if(!continuous&&!group)return read(true)
+  try{await send("beat")}
+  catch(e){
+   stop()
+   void diagnostic(failure(e,"列表读取","发送心跳"))
+  }
+ },30000)
  function stop(){stopped=true;observer.disconnect();chrome.runtime.onMessage?.removeListener(greet);clearInterval(interval);clearTimeout(timer)}
  context.stopJobReader=stop
  if(continuous||group){void scan();return}

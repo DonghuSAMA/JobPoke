@@ -1,6 +1,6 @@
 import {observe} from "./reader.js"
-import {searches,prefilter} from "./rules.js"
-import {judge,day,Job} from "./rules.js"
+import {searches,prefilter,judge,day,Job,salaryIssue,sameScreeningRules} from "./rules.js"
+import {logEntry,queryLogs,saveFailure,clearFailures} from "./run-log.js"
 const schema={
  jobs:[["accountKey","jobKey"],"updatedAt"],
  decisions:[["runId","jobKey"],["accountKey","day","outcome"],"decidedAt"],
@@ -29,17 +29,40 @@ async function badge(state:string,notice=""){
  if(notice) chrome.notifications.create("helper",{type:"basic",title:"求职助手",message:notice,iconUrl:"icon.png",silent:true},()=>void chrome.runtime.lastError)
 }
 const active=r=>r&&["RUN","WAIT"].includes(r.state)
-async function handle(m:any,sender?:chrome.runtime.MessageSender){
+async function handle(m:any,sender?:chrome.runtime.MessageSender,trace:{run?:any}={}){
+ if(m.type==="start"&&(!Number.isInteger(m.tab)||m.tab<0))return {error:"请先打开 BOSS 直聘职位列表或详情页"}
+ if(m.type==="start"){
+  const error=salaryIssue(m.cfg.floor,m.cfg.ceiling)
+  if(error)return {error}
+ }
+ if(!sender?.tab&&["batch","beat","screen"].includes(m.type))return false
+ // Reading the log must not advance timeouts, resolve receipts or change a running task.
+ if(m.type==="logs")return sender?.tab?false:queryLogs(database,m.account,m.from,m.to)
  const db=await database
  const tx=db.transaction(Object.keys(schema),"readwrite")
  const done=new Promise<void>((ok,fail)=>{tx.oncomplete=()=>ok();tx.onabort=()=>fail(tx.error)})
+ // A request can reject before the caller reaches await done.
+ done.catch(()=>{})
  const store=(key:string)=>tx.objectStore(key)
  const runs=store("runs"), jobs=store("jobs"), decisions=store("decisions"),events=store("events")
  const now=Date.now(), today=day(now)
  const history=await request(runs.getAll())
  let r=history.sort((a,b)=>b.startedAt-a.startedAt)[0]
+ trace.run=r
  let notice="",dirty=false
  const greetings=store("greetings")
+ if(sender?.tab && ((sender.frameId??0)!==0||sender.tab.id!==r?.tabId||m.id!==r?.binding||!["batch","beat","error","diagnostic","poll","end","screen","filters","pixels"].includes(m.type))) return false
+ if(m.type==="diagnostic"||m.type==="panelError"){
+  const page=m.type==="diagnostic"
+  if(page?(!sender?.tab||!r):(!m.account||!!sender?.tab))return false
+  const account=page?r.accountKey:m.account
+  const run=r?.accountKey===account?r:undefined
+  events.put(logEntry(run,account,now,today,"ERROR",m.reason,{
+   level:"error",source:page?m.source||"页面读取":"扩展面板",trigger:m.trigger,detail:m.detail,stack:m.stack
+  }))
+  await done
+  return true
+ }
  if(m.type==="clear"){
   if(active(r)||r?.pending||["II","!","?"].includes(r?.state))return {error:"请先停止任务，再清理记录"}
   const owned=history.filter(item=>item.accountKey===m.account)
@@ -50,7 +73,7 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
   const logs=await request(events.getAll())
   for(const row of rows)decisions.delete([row.runId,row.jobKey])
   for(const item of owned)runs.delete(item.runId)
-  for(const log of logs)if(ids.has(log.runId))events.delete(log.eventId)
+  for(const log of logs)if(log.accountKey===m.account||ids.has(log.runId))events.delete(log.eventId)
   for(const job of allJobs){
    if(job.accountKey!==m.account)continue
    const {accountKey,jobKey,selectedDay}=job
@@ -58,8 +81,9 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
    else jobs.delete([accountKey,jobKey])
   }
   await done
+  const cleared=await clearFailures(m.account).then(()=>true,()=>false)
   if(ids.has(r?.runId))await badge("OFF")
-  return {removed:rows.length}
+  return {removed:rows.length,warning:cleared?"":"备用错误记录清理失败"}
  }
  let pending:any
  let navigate=false,inject=false
@@ -71,15 +95,20 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
   navigate=true
   state("RUN","正在切换搜索页")
  }
- function state(code:string,step:string,alert=false){
+ let sequence=0
+ function state(code:string,step:string,alert=false,detail=""){
+  const source=m.source||({lost:"标签页",restart:"扩展生命周期",loaded:"页面加载",
+   error:"页面读取",receipt:"发送回执",end:"列表读取"})[m.type]||"任务状态"
+  const entry=logEntry(r,r.accountKey,now,today,code,step,{
+   source:code==="?"?"超时检查":source,trigger:m.trigger||m.type,detail:detail||m.detail,stack:m.stack
+  })
   r.state=code
   r.step=step
   dirty=true
   if(alert) notice=step
   if(["OK","OFF"].includes(code)) r.endedAt=now
-  events.put({eventId:crypto.randomUUID(),runId:r.runId,day:r.day,occurredAt:now,code,reason:step,notifiedAt:alert?now:null})
+  events.put({...entry,sequence:sequence++,notifiedAt:alert?now:null})
  }
- if(sender?.tab && ((sender.frameId??0)!==0||sender.tab.id!==r?.tabId||m.id!==r?.binding||!["batch","beat","error","poll","end","screen","filters","pixels"].includes(m.type))) return false
  if(m.type==="pixels"){
   await done
   if(r?.state!=="RUN"||sender?.frameId!==0||!sender.tab||r.navigating||r.pending)return false
@@ -98,7 +127,12 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
    }
   }
   else if(m.type==="restart"||m.type==="lost"&&m.tab===r.tabId) state("!","专用页中断，请在职位页点击继续",true)
-  else if(now-r.heartbeatAt>120000||now-r.progressAt>300000) state("?","长时间无进展，请检查职位页",true)
+  else if(now-r.heartbeatAt>120000||now-r.progressAt>300000){
+   const gaps=[]
+   if(now-r.heartbeatAt>120000)gaps.push("心跳中断 "+Math.floor((now-r.heartbeatAt)/1000)+" 秒（阈值 120 秒）")
+   if(now-r.progressAt>300000)gaps.push("无新进展 "+Math.floor((now-r.progressAt)/1000)+" 秒（阈值 300 秒）")
+   state("?","长时间无进展，请检查职位页",true,gaps.join("，"))
+  }
  }
  // Recover only the latest timed-out operation in this run, on the original tab.
  // Never start the reader or grant a fresh reservation during recovery.
@@ -111,9 +145,13 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
   if(m.type==="reconcile"){
    await done
    const [result]=await chrome.scripting.executeScript({target:{tabId:r.tabId},func:observe,
-    args:["receipt",false,null,{jobKey:op.jobKey,recruiterKey:op.recruiterKey,recruiterAlias:op.recruiterAlias||""}]}).catch(()=>[])
+    args:["receipt",false,null,{jobKey:op.jobKey,recruiterKey:op.recruiterKey,recruiterAlias:op.recruiterAlias||""}]}).catch(e=>{
+     enqueue({type:"diagnostic",id:r.binding,source:"发送回执",trigger:"reconcile",reason:"补查发送回执失败",
+      detail:String(e),stack:e?.stack},{tab:{id:r.tabId} as chrome.tabs.Tab})
+     return []
+    })
    if(result?.result!=="confirmed")return {run:r}
-   return handle({...m,type:"reconciled",operationId:op.operationId})
+   return handle({...m,type:"reconciled",operationId:op.operationId},undefined,trace)
   }
   if(op.operationId!==m.operationId)return {run:r}
   r.pending=op
@@ -153,21 +191,42 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
    r.progressAt=now
    const full=r.total>=r.cfg.target
    state(full?"OK":"RUN","今日合格 "+r.total+" · 本轮已发 "+r.sent,full)
-  }else if(active(r)||r.state==="!")state(op.status==="confirmed"?"OK":"!",result,true)
+  }else if(active(r)||r.state==="!"||op.status==="unknown"){
+   const cause=m.type==="receipt"?"页面未能确认发送回执":m.type==="lost"?"等待回执时标签页中断":
+    m.type==="restart"?"等待回执时扩展重新启动":"后台等待回执超过 15 秒"
+   if(active(r)||r.state==="!"){
+    state(op.status==="confirmed"?"OK":"!",result,true,op.status==="unknown"?m.detail||cause:"")
+   }else{
+    // An in-flight operation may finish after pause/stop. Keep that state and the reservation.
+    events.put(logEntry(r,r.accountKey,now,today,"!",result,{
+     source:"发送回执",trigger:m.trigger||m.type,detail:m.detail||cause,stack:m.stack
+    }))
+   }
+  }
  }
  if(r?.pending&&["start","finish"].includes(m.type))return {error:"正在核实发送结果，请稍候"}
  if(m.type==="start"&&active(r))return {error:"已有运行任务，请先暂停"}
  if(m.type==="start"&&!active(r)){
-  const sameRules=r&&Object.keys(m.cfg).every(key=>key==="target"||r.cfg[key]===m.cfg[key])
-  if(m.resume&&sameRules&&r?.day===today&&["II","!","?"].includes(r.state)&&r.accountKey===m.cfg.account){
+  if(m.resume){
+   // Never turn a stale resume into a fresh run or infer permission from the stored mode.
+   if(!r||r.day!==today||!["II","!","?"].includes(r.state)||r.accountKey!==m.cfg.account||
+      !m.runId||m.runId!==r.runId||!m.binding||m.binding!==r.binding){
+    return {error:"原任务已变化或已跨日，请重新打开面板核对任务"}
+   }
+   if(!sameScreeningRules(r.cfg,m.cfg))return {error:"筛选条件已变更，请还原后继续，或停止后开始新一轮"}
+   if(typeof r.continuous!=="boolean"||typeof m.continuous!=="boolean"||
+      ((r.continuous||m.continuous)&&m.confirmed!==true))return {error:"请在面板确认本轮继续方式"}
+   const mode=m.continuous?"自动打招呼":"仅筛选"
+   m={...m,trigger:"resume",detail:r.continuous===m.continuous?"继续 · "+mode:"已确认切换为"+mode}
    r.tabId=m.tab
    r.cfg.target=m.cfg.target
   }else{
    const startedAt=Math.max(now,(r?.startedAt||0)+1)
-   r={runId:crypto.randomUUID(),accountKey:m.cfg.account,day:today,cfg:m.cfg,tabId:m.tab,mode:"仅筛选",ruleVersion:"1.16",startedAt,count:0,repeats:0}
+   r={runId:crypto.randomUUID(),accountKey:m.cfg.account,day:today,cfg:m.cfg,tabId:m.tab,mode:"仅筛选",ruleVersion:"1.18",startedAt,count:0,repeats:0}
   }
+  trace.run=r
   r.binding=crypto.randomUUID()
-  r.continuous=m.continuous===true&&m.tab>=0
+  r.continuous=m.continuous===true
   r.mode=r.continuous?"连续筛选并打招呼":"仅筛选"
   r.total=(await request(jobs.getAll())).filter(j=>j.accountKey===r.accountKey&&j.selectedDay===today).length
   r.progressAt=r.heartbeatAt=now
@@ -190,11 +249,13 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
    state("RUN","正在核对搜索条件")
   }
  }
+ if(["pause","stop","finish"].includes(m.type)&&m.cfg&&r&&m.cfg.account!==r.accountKey)return {error:"当前任务属于其他账号"}
  if(m.type==="pause"&&active(r)) state("II","已暂停")
  if(m.type==="stop"&&r) state("OFF","已停止")
  if(m.type==="error"&&active(r)) state("!",m.reason,true)
  if(r?.state==="RUN"&&m.type==="end"){
   if(r.plan&&r.index+1<r.plan.length){
+   if(m.detail)m={...m,detail:"上一组（"+(r.index+1)+"/"+r.plan.length+"）"+m.detail}
    r.index++
    openGroup()
   }else if(r.continuous)state("OK","搜索结束 · 今日合格 "+r.total+" · 本轮已发 "+(r.sent||0),true)
@@ -211,8 +272,8 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
   for(const job of (m.jobs||[]) as Job[]){
    const old=await request(jobs.get([r.accountKey,job.jobKey]))
    const previous=await request(decisions.get([r.runId,job.jobKey]))
-   const {body,...snapshot}=job
-   let row={...snapshot,...judge(job,r.cfg),binding:sender?.tab?r.binding:null,accountKey:r.accountKey,runId:r.runId,day:today,decidedAt:now,
+   const {body,tags,...snapshot}=job
+  let row={...snapshot,...judge(job,r.cfg),binding:r.binding,accountKey:r.accountKey,runId:r.runId,day:today,decidedAt:now,screeningMode:r.mode,
     firstQueuedAt:old?.firstQueuedAt??now,selectedDay:old?.selectedDay,updatedAt:now,
     sources:[...new Set([...(previous?.sources||[]),job.source])],repeatCount:previous?previous.repeatCount+1:0}
    if(previous) r.repeats++
@@ -243,7 +304,6 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
   fresh.complete&&!fresh.readError&&!fresh.contactIssue&&fresh.history==="未联系"&&!!fresh.recruiterKey
  if(instant)m={...m,auto:true,tab:r.tabId,jobKey:m.jobs[0].jobKey}
  if((instant||m.type==="finish"&&!r?.continuous)&&r?.day===today&&["RUN","II","?","!","OK"].includes(r.state)){
-  if(m.cfg&&m.cfg.account!==r.accountKey)return {error:"请切回任务账号再结算"}
   if(m.cfg)r.cfg.target=m.cfg.target
   const pool=(await request(jobs.getAll())).filter(j=>j.accountKey===r.accountKey)
   let total=pool.filter(j=>j.selectedDay===today).length
@@ -292,6 +352,7 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
  }
  const data:any={run:r}
  if(m.type==="list"){
+  if(r?.accountKey!==m.account)data.run=undefined
   const all=await request(decisions.getAll())
   data.rows=all.filter(j=>j.day>=m.from&&j.day<=m.to&&j.accountKey===m.account)
   for(const row of data.rows){
@@ -316,14 +377,17 @@ async function handle(m:any,sender?:chrome.runtime.MessageSender){
    else await chrome.scripting.executeScript({target:{tabId:r.tabId},func:observe,args:[r.binding,r.continuous,{...group,years:r.cfg.years}]})
   }catch(error){
    const tab=await chrome.tabs.get(r.tabId).catch(()=>null)
-   if(tab?.status!=="loading")enqueue({type:"error",id:r.binding,reason:"搜索页加载失败，请在原职位页点击继续"},{tab:{id:r.tabId} as chrome.tabs.Tab})
+   const retrying=tab?.status==="loading"
+   enqueue({type:retrying?"diagnostic":"error",id:r.binding,source:"页面加载",trigger:navigate?"tabs.update":"executeScript",
+    reason:retrying?"页面仍在加载，等待加载完成":"搜索页加载失败，请在原职位页点击继续",
+    detail:String(error),stack:error?.stack},{tab:{id:r.tabId} as chrome.tabs.Tab})
   }
  }
  if(pending){
   chrome.tabs.sendMessage(r.tabId,{type:"greet",id:r.binding,jobKey:pending.jobKey,
    recruiterKey:pending.recruiterKey,recruiterAlias:pending.recruiterAlias},{frameId:0})
    .then(status=>enqueue({type:"receipt",operationId:pending.operationId,status}))
-   .catch(()=>enqueue({type:"receipt",operationId:pending.operationId,status:"unknown"}))
+   .catch(e=>enqueue({type:"receipt",operationId:pending.operationId,status:"unknown",trigger:"tabs.sendMessage",detail:String(e),stack:e?.stack}))
  }
  if(dirty){
   await badge(r.state,notice)
@@ -360,24 +424,37 @@ async function captureDigits(tab:chrome.tabs.Tab,m:any){
 }
 let chain=Promise.resolve<any>(null)
 function enqueue(m:any,sender?:chrome.runtime.MessageSender){
- chain=chain.then(()=>handle(m,sender)).catch(async e=>{
+ const trace:{run?:any}={}
+ chain=chain.then(()=>handle(m,sender,trace)).catch(async e=>{
   console.error(e)
+  const account=sender?.tab?trace.run?.accountKey:m.account||m.cfg?.account||trace.run?.accountKey
+  if(account&&m.type!=="logs"){
+   const run=trace.run?.accountKey===account?trace.run:undefined
+   const now=Date.now()
+   try{
+    await saveFailure(logEntry(run,account,now,day(now),"ERROR",String(e),{
+     level:"error",source:"后台任务",trigger:m.type,detail:m.reason,stack:e?.stack
+    }))
+   }catch(logError){console.error("无法保存备用错误记录",logError)}
+  }
+  if(m.type==="diagnostic"||m.type==="panelError")return false
   await badge("!","存储或任务异常，请检查容量并导出").catch(()=>{})
   return sender?.tab?false:{error:"保存失败，请检查扩展容量"}
  })
  return chain
 }
 chrome.runtime.onMessage.addListener((m,s,reply)=>{
- const panel=s.url===chrome.runtime.getURL("panel.html")
+ const panel=s.url?.split(/[?#]/,1)[0]===chrome.runtime.getURL("panel.html")
  if(!panel&&!s.tab)return false
  enqueue(m,panel?undefined:s).then(reply)
  return true
 })
 chrome.alarms.onAlarm.addListener(()=>enqueue({type:"check"}))
-chrome.runtime.onStartup.addListener(()=>enqueue({type:"restart"}))
-chrome.runtime.onInstalled.addListener(()=>enqueue({type:"restart"}))
-chrome.tabs.onRemoved.addListener(tab=>enqueue({type:"lost",tab}))
+chrome.runtime.onStartup.addListener(()=>enqueue({type:"restart",trigger:"runtime.onStartup",detail:"浏览器启动"}))
+chrome.runtime.onInstalled.addListener(info=>enqueue({type:"restart",trigger:"runtime.onInstalled",detail:"扩展安装或更新 · "+info.reason}))
+chrome.tabs.onRemoved.addListener(tab=>enqueue({type:"lost",tab,trigger:"tabs.onRemoved",detail:"任务标签页已关闭"}))
 chrome.tabs.onUpdated.addListener((tab,info,page)=>{
- if(info.status==="loading"||info.discarded) enqueue({type:"lost",tab,loading:!info.discarded})
+ if(info.status==="loading"||info.discarded)enqueue({type:"lost",tab,loading:!info.discarded,
+  trigger:info.discarded?"tabs.discarded":"tabs.loading",detail:info.discarded?"浏览器已丢弃任务标签页":"任务标签页开始重新加载"})
  if(info.status==="complete")enqueue({type:"loaded",tab,url:page.url})
 })
